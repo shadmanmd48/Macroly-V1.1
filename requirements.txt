@@ -1,16 +1,16 @@
 # Macroly AI Nutrition Tracker - Production & Development Dependencies
 
 # Web Framework & Server
-fastapi>=0.115.0
-uvicorn[standard]>=0.30.0
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
 
 # Data Models & Settings
-pydantic>=2.10.0
-python-dotenv>=1.0.1
+pydantic==2.12.5
+python-dotenv==1.2.2
 
 # Database Drivers
-psycopg2-binary>=2.9.10
+psycopg2-binary==2.9.13
 
 # External API & AI Integration
-requests>=2.32.0
-groq>=0.11.0
+requests==2.32.5
+groq==1.7.0

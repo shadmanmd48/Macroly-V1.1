@@ -481,6 +481,17 @@ class TestMacrolyFeatures(unittest.TestCase):
         self.assertIn('android:allowBackup="false"', manifest_xml)
         self.assertNotIn('android:allowBackup="true"', manifest_xml)
 
+    def test_sec09_requirements_pinned(self):
+        """SEC-09: All dependencies in requirements.txt must use exact == version pinning."""
+        req_path = os.path.join(REPO_ROOT, "requirements.txt")
+        with open(req_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip() and not ln.strip().startswith("#")]
+        self.assertGreater(len(lines), 0)
+        for line in lines:
+            self.assertIn("==", line, f"Dependency '{line}' is not exact-pinned with ==")
+            self.assertNotIn(">=", line)
+            self.assertNotIn("~=", line)
+
 if __name__ == "__main__":
     unittest.main()
 
