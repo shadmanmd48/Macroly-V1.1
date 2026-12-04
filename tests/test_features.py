@@ -352,6 +352,17 @@ class TestMacrolyFeatures(unittest.TestCase):
         self.assertIsNotNone(saved)
         self.assertLessEqual(saved.total_calories, 2_000_000_000)
 
+    # =========================================================================
+    # 8. Security Hardening Regression Checks (SEC-02+)
+    # =========================================================================
+    def test_sec02_android_cleartext_traffic_disabled(self):
+        """SEC-02: AndroidManifest must disallow cleartext HTTP traffic."""
+        manifest_path = os.path.join(REPO_ROOT, "android", "app", "src", "main", "AndroidManifest.xml")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest_xml = fh.read()
+        self.assertIn('android:usesCleartextTraffic="false"', manifest_xml)
+        self.assertNotIn('android:usesCleartextTraffic="true"', manifest_xml)
+
 if __name__ == "__main__":
     unittest.main()
 
