@@ -473,6 +473,14 @@ class TestMacrolyFeatures(unittest.TestCase):
                 os.environ["ENVIRONMENT"] = orig_env
             importlib.reload(main_mod)
 
+    def test_sec08_android_backup_disabled(self):
+        """SEC-08: AndroidManifest must disable ADB app backup."""
+        manifest_path = os.path.join(REPO_ROOT, "android", "app", "src", "main", "AndroidManifest.xml")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest_xml = fh.read()
+        self.assertIn('android:allowBackup="false"', manifest_xml)
+        self.assertNotIn('android:allowBackup="true"', manifest_xml)
+
 if __name__ == "__main__":
     unittest.main()
 
