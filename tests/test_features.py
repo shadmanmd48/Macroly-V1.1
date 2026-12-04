@@ -363,6 +363,50 @@ class TestMacrolyFeatures(unittest.TestCase):
         self.assertIn('android:usesCleartextTraffic="false"', manifest_xml)
         self.assertNotIn('android:usesCleartextTraffic="true"', manifest_xml)
 
+    def test_sec03_chat_rate_limit_enforced(self):
+        """SEC-03: /api/chat must enforce per-user and per-IP rate limits with HTTP 429."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        from backend.auth import get_current_user
+        from backend.models import UserProfile
+
+        test_user = UserProfile(id="rate_limit_test_user", email="rl@test.com", display_name="RateUser")
+        main_mod.app.dependency_overrides[get_current_user] = lambda: test_user
+        orig_user_limit = main_mod.CHAT_RATE_LIMIT_USER
+        orig_ip_limit = main_mod.CHAT_RATE_LIMIT_IP
+        try:
+            main_mod._chat_rate_buckets.clear()
+            main_mod.CHAT_RATE_LIMIT_USER = 2
+            main_mod.CHAT_RATE_LIMIT_IP = 5
+            client = TestClient(main_mod.app)
+
+            r1 = client.post("/api/chat", json={"message": "1 boiled egg for breakfast"})
+            r2 = client.post("/api/chat", json={"message": "1 apple for snack"})
+            r3 = client.post("/api/chat", json={"message": "1 banana for snack"})
+
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r3.status_code, 429)
+            self.assertIn("Retry-After", r3.headers)
+
+            # Verify per-IP limit across distinct users
+            main_mod._chat_rate_buckets.clear()
+            main_mod.CHAT_RATE_LIMIT_USER = 10
+            main_mod.CHAT_RATE_LIMIT_IP = 2
+            user_idx = {"n": 0}
+            main_mod.app.dependency_overrides[get_current_user] = lambda: (
+                user_idx.__setitem__("n", user_idx["n"] + 1)
+                or UserProfile(id=f"rl_user_{user_idx['n']}", email="rl@test.com", display_name="RL")
+            )
+            self.assertEqual(client.post("/api/chat", json={"message": "hello"}).status_code, 200)
+            self.assertEqual(client.post("/api/chat", json={"message": "hello"}).status_code, 200)
+            self.assertEqual(client.post("/api/chat", json={"message": "hello"}).status_code, 429)
+        finally:
+            main_mod.CHAT_RATE_LIMIT_USER = orig_user_limit
+            main_mod.CHAT_RATE_LIMIT_IP = orig_ip_limit
+            main_mod._chat_rate_buckets.clear()
+            main_mod.app.dependency_overrides.clear()
+
 if __name__ == "__main__":
     unittest.main()
 

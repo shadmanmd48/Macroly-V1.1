@@ -1,13 +1,16 @@
 import os
+import time
 import logging
-from typing import Dict, Any, List
+import threading
+from collections import deque
+from typing import Dict, Any, List, Deque
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
 # Ensure environment variables are loaded
 load_dotenv(override=False)
 
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -68,6 +71,71 @@ app.add_middleware(
 )
 
 FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
+
+# Per-user and per-IP sliding-window rate limiter for /api/chat
+CHAT_RATE_LIMIT_USER = int(os.getenv("CHAT_RATE_LIMIT_USER", "20"))
+CHAT_RATE_LIMIT_IP = int(os.getenv("CHAT_RATE_LIMIT_IP", "40"))
+CHAT_RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("CHAT_RATE_LIMIT_WINDOW_SECONDS", "60"))
+MAX_RATE_LIMIT_KEYS = 5000
+_chat_rate_buckets: Dict[str, Deque[float]] = {}
+_chat_rate_lock = threading.Lock()
+
+
+def _extract_client_ip(request: Request) -> str:
+    """Resolve client IP from trusted rightmost proxy hop or direct peer address."""
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        if hops:
+            return hops[-1]
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+def _consume_rate_slot(key: str, limit: int, window: int, now: float) -> int:
+    """Record a request timestamp for key or return seconds until retry if over limit."""
+    bucket = _chat_rate_buckets.setdefault(key, deque())
+    cutoff = now - window
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        return max(1, int(window - (now - bucket[0])) + 1)
+    bucket.append(now)
+    return 0
+
+
+def _prune_rate_buckets(now: float, window: int) -> None:
+    """Bound in-memory rate limit dictionary size to prevent memory exhaustion."""
+    if len(_chat_rate_buckets) < MAX_RATE_LIMIT_KEYS:
+        return
+    cutoff = now - window
+    stale = [k for k, dq in _chat_rate_buckets.items() if not dq or dq[-1] <= cutoff]
+    for k in stale:
+        _chat_rate_buckets.pop(k, None)
+    if len(_chat_rate_buckets) >= MAX_RATE_LIMIT_KEYS:
+        for k in list(_chat_rate_buckets.keys())[: len(_chat_rate_buckets) - MAX_RATE_LIMIT_KEYS + 100]:
+            _chat_rate_buckets.pop(k, None)
+
+
+def _enforce_chat_rate_limit(request: Request, user_id: str) -> None:
+    """Enforce per-user and per-IP sliding-window limits on /api/chat."""
+    now = time.monotonic()
+    client_ip = _extract_client_ip(request)
+    with _chat_rate_lock:
+        _prune_rate_buckets(now, CHAT_RATE_LIMIT_WINDOW_SECONDS)
+        user_retry = _consume_rate_slot(f"user:{user_id}", CHAT_RATE_LIMIT_USER, CHAT_RATE_LIMIT_WINDOW_SECONDS, now)
+        if user_retry:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many chat requests. Please wait a moment before trying again.",
+                headers={"Retry-After": str(user_retry)},
+            )
+        ip_retry = _consume_rate_slot(f"ip:{client_ip}", CHAT_RATE_LIMIT_IP, CHAT_RATE_LIMIT_WINDOW_SECONDS, now)
+        if ip_retry:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests from this network. Please slow down.",
+                headers={"Retry-After": str(ip_retry)},
+            )
 
 @app.get("/api/config")
 def get_public_config() -> Dict[str, str]:
@@ -164,8 +232,9 @@ def get_history_endpoint(user: UserProfile = Depends(get_current_user)) -> List[
     return data_store.get_user_history(user.id)
 
 @app.post("/api/chat", response_model=ChatMessage)
-def chat_endpoint(req: ChatRequest, user: UserProfile = Depends(get_current_user)):
+def chat_endpoint(req: ChatRequest, request: Request, user: UserProfile = Depends(get_current_user)):
     """Process nutrition chat message strictly scoped to the authenticated user."""
+    _enforce_chat_rate_limit(request, user.id)
     user_text = req.message.strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Message cannot be empty")
