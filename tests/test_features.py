@@ -436,6 +436,22 @@ class TestMacrolyFeatures(unittest.TestCase):
         self.assertNotIn("database", body)
         self.assertNotIn("target", body)
 
+    def test_sec06_security_headers_present(self):
+        """SEC-06: Responses must include HSTS, X-Frame-Options, X-Content-Type-Options, and CSP."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        client = TestClient(main_mod.app)
+        for path in ("/api/health", "/"):
+            resp = client.get(path)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
+            self.assertIn("max-age=31536000", resp.headers.get("strict-transport-security", ""))
+            csp = resp.headers.get("content-security-policy", "")
+            self.assertIn("frame-ancestors 'none'", csp)
+            self.assertIn("object-src 'none'", csp)
+
 if __name__ == "__main__":
     unittest.main()
 
