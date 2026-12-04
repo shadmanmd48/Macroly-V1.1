@@ -407,6 +407,22 @@ class TestMacrolyFeatures(unittest.TestCase):
             main_mod._chat_rate_buckets.clear()
             main_mod.app.dependency_overrides.clear()
 
+    def test_sec04_cors_blocks_arbitrary_onrender_origins(self):
+        """SEC-04: CORS must allow exact Render/Capacitor origins and reject arbitrary *.onrender.com subdomains."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        client = TestClient(main_mod.app)
+
+        allowed_resp = client.get("/api/health", headers={"Origin": "https://macroly-v1-1.onrender.com"})
+        self.assertEqual(allowed_resp.headers.get("access-control-allow-origin"), "https://macroly-v1-1.onrender.com")
+
+        cap_resp = client.get("/api/health", headers={"Origin": "capacitor://localhost"})
+        self.assertEqual(cap_resp.headers.get("access-control-allow-origin"), "capacitor://localhost")
+
+        evil_resp = client.get("/api/health", headers={"Origin": "https://attacker.onrender.com"})
+        self.assertIsNone(evil_resp.headers.get("access-control-allow-origin"))
+
 if __name__ == "__main__":
     unittest.main()
 
