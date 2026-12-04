@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import logging
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
@@ -777,46 +778,7 @@ class AIInterpreter:
             clean_json_str = re.sub(r'\s*```$', '', clean_json_str).strip()
 
             parsed_data = json.loads(clean_json_str)
-            raw_items = parsed_data.get("items", [])
-            meal_type = parsed_data.get("meal_type") or self._infer_meal_type(text)
-
-            if not raw_items:
-                logger.warning("⚠️ [PARSER: Groq LLM] Groq returned empty items list for: '%s'", text)
-                return None
-
-            food_items: List[FoodItem] = []
-            for it in raw_items:
-                raw_name = str(it.get("name", "")).strip()
-                if not raw_name:
-                    continue
-                try:
-                    qty = float(it.get("quantity") or 1.0)
-                except (ValueError, TypeError):
-                    qty = 1.0
-                unit = str(it.get("unit") or "serving").strip()
-
-                # Defensive normalization: if model returns quantity=250 and unit="ml", normalize to 1 unit of 250ml
-                if unit.lower() in ["ml", "g", "gram", "grams", "oz"] and qty > 5:
-                    unit = f"{int(qty) if qty.is_integer() else qty}{unit.lower()}"
-                    qty = 1.0
-
-                nut = nutrition_service.get_nutrition(raw_name, qty, unit)
-                food_items.append(FoodItem(
-                    name=nut.get("name", raw_name.title()),
-                    quantity=qty,
-                    unit=nut.get("unit", unit),
-                    calories=nut["calories"],
-                    protein=nut["protein"],
-                    carbs=nut["carbs"],
-                    fats=nut["fats"]
-                ))
-
-            if food_items:
-                return {
-                    "items": food_items,
-                    "meal_type": meal_type
-                }
-            return None
+            return self._validate_and_resolve_groq_payload(parsed_data, text)
 
         except RateLimitError as e:
             logger.error("❌ [PARSER: Groq LLM] Groq rate limit hit: %s", e)
@@ -827,6 +789,77 @@ class AIInterpreter:
         except Exception as e:
             logger.error("❌ [PARSER: Groq LLM] Groq API error: %s", e)
             return None
+
+    def _validate_and_resolve_groq_payload(self, parsed_data: Any, text: str) -> Optional[Dict[str, Any]]:
+        """Schema-validate and clamp Groq JSON output to safe, finite nutrition bounds."""
+        if not isinstance(parsed_data, dict):
+            return None
+
+        raw_items = parsed_data.get("items", [])
+        if not isinstance(raw_items, list) or not raw_items:
+            logger.warning("⚠️ [PARSER: Groq LLM] Groq returned empty items list for: '%s'", text)
+            return None
+
+        raw_meal_type = str(parsed_data.get("meal_type") or "").strip()
+        meal_type_lookup = {mt.lower(): mt for mt in VALID_MEAL_TYPES}
+        meal_type_lookup["snack"] = "Snacks"
+        meal_type = meal_type_lookup.get(raw_meal_type.lower()) or self._infer_meal_type(text)
+
+        food_items: List[FoodItem] = []
+        for it in raw_items[:25]:
+            if not isinstance(it, dict):
+                continue
+            raw_name = str(it.get("name", "")).strip()[:120]
+            if not raw_name:
+                continue
+
+            raw_qty = it.get("quantity")
+            try:
+                qty = float(1.0 if raw_qty is None else raw_qty)
+            except (ValueError, TypeError):
+                qty = 1.0
+            if not math.isfinite(qty) or qty <= 0.0:
+                qty = 1.0
+            qty = max(0.01, min(qty, 1000.0))
+
+            unit = str(it.get("unit") or "serving").strip()[:40] or "serving"
+
+            # Defensive normalization: if model returns quantity=250 and unit="ml", normalize to 1 unit of 250ml
+            if unit.lower() in ["ml", "g", "gram", "grams", "oz"] and qty > 5:
+                unit = f"{int(qty) if qty.is_integer() else qty}{unit.lower()}"[:40]
+                qty = 1.0
+
+            nut = nutrition_service.get_nutrition(raw_name, qty, unit)
+            safe_cal = nut.get("calories", 0)
+            if not isinstance(safe_cal, (int, float)) or not math.isfinite(float(safe_cal)):
+                safe_cal = 0
+            safe_cal = max(0, min(int(round(float(safe_cal))), 20000))
+
+            def _clamp_macro(val: Any) -> float:
+                try:
+                    num = float(val)
+                except (ValueError, TypeError):
+                    return 0.0
+                if not math.isfinite(num):
+                    return 0.0
+                return round(max(0.0, min(num, 2000.0)), 1)
+
+            food_items.append(FoodItem(
+                name=str(nut.get("name") or raw_name.title())[:120],
+                quantity=qty,
+                unit=str(nut.get("unit") or unit)[:40],
+                calories=safe_cal,
+                protein=_clamp_macro(nut.get("protein", 0.0)),
+                carbs=_clamp_macro(nut.get("carbs", 0.0)),
+                fats=_clamp_macro(nut.get("fats", 0.0)),
+            ))
+
+        if food_items:
+            return {
+                "items": food_items,
+                "meal_type": meal_type,
+            }
+        return None
 
     def _create_meal_from_items(
         self,

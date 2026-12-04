@@ -501,6 +501,33 @@ class TestMacrolyFeatures(unittest.TestCase):
         self.assertIn("sha384-Z3REaz79l2IaAZqJsSABtTbhjgOUYyV3p90XNnAPCSHg3EMTz1fouunq9WZRtj3d", html_src)
         self.assertIn('crossorigin="anonymous"', html_src)
 
+    def test_sec11_groq_payload_nan_inf_negative_clamping(self):
+        """SEC-11: Groq parser output must safely reject/clamp NaN, Inf, negative, and oversized values."""
+        import math
+        payload = {
+            "meal_type": "DROP TABLE users",
+            "items": [
+                {"name": "boiled egg", "quantity": float("nan"), "unit": "egg"},
+                {"name": "apple", "quantity": "Infinity", "unit": "apple"},
+                {"name": "banana", "quantity": -10, "unit": "banana"},
+                {"name": "toast", "quantity": 999999, "unit": "slice"},
+                "not_a_dict_entry",
+            ],
+        }
+        res = self.ai._validate_and_resolve_groq_payload(payload, "had breakfast")
+        self.assertIsNotNone(res)
+        self.assertIn(res["meal_type"], VALID_MEAL_TYPES)
+        self.assertEqual(len(res["items"]), 4)
+        for item in res["items"]:
+            self.assertTrue(math.isfinite(item.quantity))
+            self.assertGreater(item.quantity, 0.0)
+            self.assertLessEqual(item.quantity, 1000.0)
+            self.assertGreaterEqual(item.calories, 0)
+            self.assertLessEqual(item.calories, 20000)
+            self.assertGreaterEqual(item.protein, 0.0)
+            self.assertGreaterEqual(item.carbs, 0.0)
+            self.assertGreaterEqual(item.fats, 0.0)
+
 if __name__ == "__main__":
     unittest.main()
 
