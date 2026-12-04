@@ -492,6 +492,15 @@ class TestMacrolyFeatures(unittest.TestCase):
             self.assertNotIn(">=", line)
             self.assertNotIn("~=", line)
 
+    def test_sec10_landing_cdn_sri_hashes(self):
+        """SEC-10: External CDN scripts on landing page must include SRI integrity and crossorigin attributes."""
+        landing_path = os.path.join(REPO_ROOT, "macroly-landing", "index.html")
+        with open(landing_path, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        self.assertIn("sha384-g4NTh/Iv5PPU4xPyhEWqPcwtNXOvdaDI8LLnyYfyNZOjKJeYQyjzQ9X5275eBjpt", html_src)
+        self.assertIn("sha384-Z3REaz79l2IaAZqJsSABtTbhjgOUYyV3p90XNnAPCSHg3EMTz1fouunq9WZRtj3d", html_src)
+        self.assertIn('crossorigin="anonymous"', html_src)
+
 if __name__ == "__main__":
     unittest.main()
 
