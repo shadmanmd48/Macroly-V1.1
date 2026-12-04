@@ -147,10 +147,9 @@ def get_public_config() -> Dict[str, str]:
 
 @app.get("/api/health")
 def health_check() -> Dict[str, Any]:
-    db_info = get_database_info()
+    """Minimal liveness probe without exposing database host, port, or engine details."""
     return {
         "status": "healthy",
-        "database": db_info,
         "timestamp": datetime.now().isoformat()
     }
 

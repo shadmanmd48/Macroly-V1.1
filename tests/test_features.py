@@ -423,6 +423,19 @@ class TestMacrolyFeatures(unittest.TestCase):
         evil_resp = client.get("/api/health", headers={"Origin": "https://attacker.onrender.com"})
         self.assertIsNone(evil_resp.headers.get("access-control-allow-origin"))
 
+    def test_sec05_health_check_no_db_disclosure(self):
+        """SEC-05: /api/health must not disclose database engine, host, or port."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        client = TestClient(main_mod.app)
+        resp = client.get("/api/health")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body.get("status"), "healthy")
+        self.assertNotIn("database", body)
+        self.assertNotIn("target", body)
+
 if __name__ == "__main__":
     unittest.main()
 
