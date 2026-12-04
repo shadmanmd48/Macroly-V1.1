@@ -47,7 +47,19 @@ async def lifespan(app: FastAPI):
         logger.warning("=" * 65)
     yield
 
-app = FastAPI(title="Macroly AI Nutrition Tracker API", version="3.0.0", lifespan=lifespan)
+IS_PRODUCTION = (
+    os.getenv("ENVIRONMENT", "").lower() == "production"
+    or os.getenv("RENDER", "").lower() == "true"
+)
+
+app = FastAPI(
+    title="Macroly AI Nutrition Tracker API",
+    version="3.0.0",
+    lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+)
 
 app.add_middleware(
     CORSMiddleware,

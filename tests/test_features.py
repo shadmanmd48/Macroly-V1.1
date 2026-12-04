@@ -452,6 +452,27 @@ class TestMacrolyFeatures(unittest.TestCase):
             self.assertIn("frame-ancestors 'none'", csp)
             self.assertIn("object-src 'none'", csp)
 
+    def test_sec07_docs_disabled_in_production(self):
+        """SEC-07: /docs, /redoc, and /openapi.json must return 404 in production mode."""
+        import importlib
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        orig_env = os.environ.get("ENVIRONMENT")
+        try:
+            os.environ["ENVIRONMENT"] = "production"
+            importlib.reload(main_mod)
+            prod_client = TestClient(main_mod.app)
+            self.assertEqual(prod_client.get("/docs").status_code, 404)
+            self.assertEqual(prod_client.get("/redoc").status_code, 404)
+            self.assertEqual(prod_client.get("/openapi.json").status_code, 404)
+        finally:
+            if orig_env is None:
+                os.environ.pop("ENVIRONMENT", None)
+            else:
+                os.environ["ENVIRONMENT"] = orig_env
+            importlib.reload(main_mod)
+
 if __name__ == "__main__":
     unittest.main()
 
