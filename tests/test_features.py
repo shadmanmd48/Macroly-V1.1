@@ -528,6 +528,76 @@ class TestMacrolyFeatures(unittest.TestCase):
             self.assertGreaterEqual(item.carbs, 0.0)
             self.assertGreaterEqual(item.fats, 0.0)
 
+    def test_sec12_privacy_export_delete_and_policy(self):
+        """SEC-12: Users can export/delete strictly their own data and view a Privacy Policy."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        from backend.auth import get_current_user, _TOKEN_CACHE
+
+        self.store.add_meal(
+            MealLog(
+                id="meal_export_a",
+                title="Alpha Oats",
+                meal_type="Breakfast",
+                timestamp="8:00 AM",
+                total_calories=300,
+                items=[],
+            ),
+            user_id=self.user_a,
+        )
+        self.store.add_meal(
+            MealLog(
+                id="meal_export_b",
+                title="Beta Steak",
+                meal_type="Dinner",
+                timestamp="8:00 PM",
+                total_calories=650,
+                items=[],
+            ),
+            user_id=self.user_b,
+        )
+
+        client = TestClient(main_mod.app)
+        self.assertEqual(client.get("/api/user/export").status_code, 401)
+        self.assertEqual(client.delete("/api/user/account").status_code, 401)
+
+        privacy_resp = client.get("/privacy")
+        self.assertEqual(privacy_resp.status_code, 200)
+        self.assertIn("Privacy Policy", privacy_resp.text)
+
+        orig_store = main_mod.data_store
+        user_a_prof = self.store.get_user(self.user_a)
+        _TOKEN_CACHE["sec12_tok_a"] = (user_a_prof, 9999999999.0)
+        try:
+            main_mod.data_store = self.store
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_a_prof
+
+            exp_resp = client.get("/api/user/export")
+            self.assertEqual(exp_resp.status_code, 200)
+            exp_data = exp_resp.json()
+            self.assertEqual(exp_data["profile"]["id"], self.user_a)
+            meal_ids = [m["id"] for m in exp_data["meals"]]
+            self.assertIn("meal_export_a", meal_ids)
+            self.assertNotIn("meal_export_b", meal_ids)
+
+            del_resp = client.delete("/api/user/account")
+            self.assertEqual(del_resp.status_code, 200)
+            self.assertEqual(del_resp.json()["status"], "deleted")
+            self.assertNotIn("sec12_tok_a", _TOKEN_CACHE)
+            self.assertIsNone(self.store.get_user(self.user_a))
+            self.assertEqual(len(self.store.get_all_meals(self.user_a)), 0)
+
+            # User B must remain completely untouched
+            self.assertIsNotNone(self.store.get_user(self.user_b))
+            self.assertEqual(len(self.store.get_all_meals(self.user_b)), 1)
+        finally:
+            main_mod.data_store = orig_store
+            main_mod.app.dependency_overrides.clear()
+            _TOKEN_CACHE.pop("sec12_tok_a", None)
+
+        landing_privacy = os.path.join(REPO_ROOT, "macroly-landing", "privacy.html")
+        self.assertTrue(os.path.exists(landing_privacy))
+
 if __name__ == "__main__":
     unittest.main()
 

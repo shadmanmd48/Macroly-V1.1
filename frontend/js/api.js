@@ -268,5 +268,20 @@ const api = {
       headers: this._getHeaders(false)
     });
     return await this._handleResponse(res, "Failed to fetch nutrition history");
+  },
+
+  async exportUserData() {
+    const res = await fetch(`${API_BASE}/api/user/export`, {
+      headers: this._getHeaders(false)
+    });
+    return await this._handleResponse(res, "Failed to export user data");
+  },
+
+  async deleteUserAccount() {
+    const res = await fetch(`${API_BASE}/api/user/account`, {
+      method: "DELETE",
+      headers: this._getHeaders(false)
+    });
+    return await this._handleResponse(res, "Failed to delete account");
   }
 };

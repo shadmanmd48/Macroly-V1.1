@@ -41,6 +41,13 @@ def _prune_token_cache(now: float) -> None:
             for t, _ in sorted_by_expiry[:excess]:
                 _TOKEN_CACHE.pop(t, None)
 
+
+def evict_user_tokens(user_id: str) -> None:
+    """Remove all cached verification entries belonging to the given user_id."""
+    tokens_to_remove = [t for t, (profile, _) in _TOKEN_CACHE.items() if profile.id == user_id]
+    for t in tokens_to_remove:
+        _TOKEN_CACHE.pop(t, None)
+
 def verify_supabase_token(token: str) -> UserProfile:
     """Verifies a Supabase Auth JWT token using the Supabase Auth API."""
     now = time.time()

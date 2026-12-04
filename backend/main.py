@@ -21,7 +21,7 @@ from backend.models import (
     UpdateVitalsRequest, DayTransitionStatus
 )
 from backend.database import data_store
-from backend.auth import get_current_user, SUPABASE_URL, SUPABASE_ANON_KEY
+from backend.auth import get_current_user, evict_user_tokens, SUPABASE_URL, SUPABASE_ANON_KEY
 from backend.ai_interpreter import ai_interpreter
 from backend.smart_cache import get_database_info
 
@@ -386,6 +386,26 @@ def reset_store(user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]
     data_store.reset_to_default(user.id)
     return {"status": "success", "dashboard": data_store.get_dashboard(user.id)}
 
+
+@app.get("/api/user/export")
+def export_user_data_endpoint(user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+    """Export all personal profile, vitals, meal logs, history, and chat data for the caller."""
+    return data_store.export_user_data(user.id)
+
+
+@app.delete("/api/user/account")
+def delete_user_account_endpoint(user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+    """Permanently delete the authenticated user's profile and all nutrition records."""
+    deleted = data_store.delete_user_account(user.id)
+    if not deleted:
+        raise HTTPException(status_code=500, detail="Failed to delete account data")
+    ai_interpreter.pending_food_logs.pop(user.id, None)
+    evict_user_tokens(user.id)
+    return {
+        "status": "deleted",
+        "message": "Your Macroly profile and nutrition data have been permanently deleted."
+    }
+
 # Mount frontend files
 if os.path.exists(FRONTEND_DIR):
     app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
@@ -406,6 +426,11 @@ if os.path.exists(FRONTEND_DIR):
     def serve_index() -> FileResponse:
         """Serve the frontend single-page application index."""
         return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+
+    @app.get("/privacy")
+    def serve_privacy() -> FileResponse:
+        """Serve the Macroly Privacy Policy page."""
+        return FileResponse(os.path.join(FRONTEND_DIR, "privacy.html"))
 
 # Mount landing page files
 LANDING_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "macroly-landing"))

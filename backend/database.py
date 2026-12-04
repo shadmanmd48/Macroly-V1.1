@@ -1387,6 +1387,51 @@ class DataStore:
             self.chat_histories[user_id] = []
         self.chat_histories[user_id].append(message)
 
+    def export_user_data(self, user_id: str) -> Dict[str, Any]:
+        """Export all application data belonging exclusively to the specified user."""
+        if user_id == "Elena":
+            user_id = ELENA_USER_ID
+        profile = self.get_user(user_id)
+        vitals = self.get_vitals(user_id)
+        meals = self.get_all_meals(user_id)
+        history = self.get_user_history(user_id)
+        chat_history = self.get_chat_history(user_id)
+        return {
+            "exported_at": get_ist_now().isoformat(),
+            "profile": profile.model_dump() if profile else None,
+            "vitals": vitals.model_dump() if vitals else None,
+            "meals": [m.model_dump() for m in meals],
+            "daily_history": history,
+            "chat_history": [c.model_dump() for c in chat_history],
+        }
+
+    def delete_user_account(self, user_id: str) -> bool:
+        """Permanently delete all Macroly database records for the specified user."""
+        if user_id == "Elena":
+            user_id = ELENA_USER_ID
+        placeholder = "%s" if self.use_postgres else "?"
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(f"DELETE FROM meal_logs WHERE user_id = {placeholder}", (user_id,))
+            cursor.execute(f"DELETE FROM user_vitals WHERE user_id = {placeholder}", (user_id,))
+            cursor.execute(f"DELETE FROM daily_history WHERE user_id = {placeholder}", (user_id,))
+            cursor.execute(f"DELETE FROM users WHERE id = {placeholder}", (user_id,))
+            conn.commit()
+            self.chat_histories.pop(user_id, None)
+            logger.info("Deleted account and all data for user %s", user_id)
+            return True
+        except Exception as e:
+            logger.error("Error deleting account for user %s: %s", user_id, e)
+            return False
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     # Dynamic property for backward compatibility
     @property
     def meals(self) -> List[MealLog]:

@@ -334,6 +334,59 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  const exportHistoryRow = document.getElementById("exportHistoryRow");
+  if (exportHistoryRow) {
+    exportHistoryRow.addEventListener("click", async () => {
+      try {
+        const exportPayload = await api.exportUserData();
+        const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `macroly-export-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        alert("Failed to export nutrition data: " + (err.message || "Unknown error"));
+      }
+    });
+  }
+
+  const privacyPolicyRow = document.getElementById("privacyPolicyRow");
+  if (privacyPolicyRow) {
+    privacyPolicyRow.addEventListener("click", () => {
+      const targetUrl = api.isNativeApp() ? "privacy.html" : "/privacy";
+      window.open(targetUrl, "_blank", "noopener,noreferrer");
+    });
+  }
+
+  const deleteAccountRow = document.getElementById("deleteAccountRow");
+  if (deleteAccountRow) {
+    deleteAccountRow.addEventListener("click", async () => {
+      const confirmed = confirm(
+        "Permanently delete your Macroly profile, meals, vitals, and daily history? This cannot be undone."
+      );
+      if (!confirmed) return;
+      try {
+        await api.deleteUserAccount();
+        if (supabaseClient) {
+          try {
+            await supabaseClient.auth.signOut();
+          } catch (e) {}
+        }
+        api.setAuthToken("");
+        resetUserStateUI();
+        dismissProfileLoadingOverlay();
+        showAuthOverlay();
+        alert("Your Macroly profile and nutrition data have been permanently deleted.");
+      } catch (err) {
+        alert("Failed to delete account: " + (err.message || "Unknown error"));
+      }
+    });
+  }
+
   if (editProfileBtn) {
     editProfileBtn.addEventListener("click", () => openVitalsModal());
   }
