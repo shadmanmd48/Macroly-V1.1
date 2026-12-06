@@ -13,7 +13,7 @@ load_dotenv(override=False)
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from datetime import datetime
 from backend.models import (
     ChatRequest, ChatMessage, DashboardSummary, ManualOverrideRequest,
@@ -21,7 +21,13 @@ from backend.models import (
     UpdateVitalsRequest, DayTransitionStatus
 )
 from backend.database import data_store
-from backend.auth import get_current_user, evict_user_tokens, SUPABASE_URL, SUPABASE_ANON_KEY
+from backend.auth import (
+    get_current_user,
+    evict_user_tokens,
+    delete_supabase_auth_user,
+    SUPABASE_URL,
+    SUPABASE_ANON_KEY,
+)
 from backend.ai_interpreter import ai_interpreter
 from backend.smart_cache import get_database_info
 
@@ -61,36 +67,56 @@ app = FastAPI(
     openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
+_PROD_ORIGINS = [
+    "http://localhost",
+    "https://localhost",
+    "capacitor://localhost",
+    "https://macroly-v1-1.onrender.com",
+]
+_DEV_ORIGINS = _PROD_ORIGINS + [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://localhost:8000",
+    "http://127.0.0.1",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:8000",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost",
-        "https://localhost",
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://localhost:8000",
-        "http://127.0.0.1",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:8000",
-        "capacitor://localhost",
-        "https://macroly-v1-1.onrender.com"
-    ],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^capacitor://localhost$|^https://macroly-v1-1\.onrender\.com$",
+    allow_origins=_PROD_ORIGINS if IS_PRODUCTION else _DEV_ORIGINS,
+    allow_origin_regex=(
+        r"^https?://localhost$|^capacitor://localhost$|^https://macroly-v1-1\.onrender\.com$"
+        if IS_PRODUCTION
+        else r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^capacitor://localhost$|^https://macroly-v1-1\.onrender\.com$"
+    ),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+_CONNECT_SRC_HOSTS = (
+    "'self' https://*.supabase.co wss://*.supabase.co https://macroly-v1-1.onrender.com"
+    if IS_PRODUCTION
+    else "'self' https://*.supabase.co wss://*.supabase.co https://macroly-v1-1.onrender.com http://localhost:* http://127.0.0.1:*"
 )
 
 CONTENT_SECURITY_POLICY = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+    "script-src 'self' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; "
     "font-src 'self' https://fonts.gstatic.com data:; "
     "img-src 'self' data: blob: https:; "
-    "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://macroly-v1-1.onrender.com http://localhost:* http://127.0.0.1:*; "
+    f"connect-src {_CONNECT_SRC_HOSTS}; "
     "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 )
+
+
+@app.exception_handler(PermissionError)
+async def permission_error_handler(request: Request, exc: PermissionError):
+    """Map deleted/revoked account operations cleanly to HTTP 401."""
+    return JSONResponse(status_code=401, content={"detail": str(exc) or "Unauthorized"})
 
 
 @app.middleware("http")
@@ -107,22 +133,26 @@ async def add_security_headers(request: Request, call_next):
 
 FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
 
-# Per-user and per-IP sliding-window rate limiter for /api/chat
+# Per-user and per-IP sliding-window rate limiter
 CHAT_RATE_LIMIT_USER = int(os.getenv("CHAT_RATE_LIMIT_USER", "20"))
 CHAT_RATE_LIMIT_IP = int(os.getenv("CHAT_RATE_LIMIT_IP", "40"))
 CHAT_RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("CHAT_RATE_LIMIT_WINDOW_SECONDS", "60"))
+MUTATION_RATE_LIMIT_USER = int(os.getenv("MUTATION_RATE_LIMIT_USER", "30"))
+MUTATION_RATE_LIMIT_IP = int(os.getenv("MUTATION_RATE_LIMIT_IP", "60"))
+TRUSTED_PROXY_COUNT = max(0, int(os.getenv("TRUSTED_PROXY_COUNT", "1")))
 MAX_RATE_LIMIT_KEYS = 5000
 _chat_rate_buckets: Dict[str, Deque[float]] = {}
 _chat_rate_lock = threading.Lock()
 
 
 def _extract_client_ip(request: Request) -> str:
-    """Resolve client IP from trusted rightmost proxy hop or direct peer address."""
+    """Resolve client IP from X-Forwarded-For by skipping TRUSTED_PROXY_COUNT trailing proxy hops."""
     forwarded = request.headers.get("x-forwarded-for", "").strip()
     if forwarded:
         hops = [h.strip() for h in forwarded.split(",") if h.strip()]
         if hops:
-            return hops[-1]
+            client_idx = max(0, len(hops) - TRUSTED_PROXY_COUNT - 1)
+            return hops[client_idx]
     return request.client.host if request.client and request.client.host else "unknown"
 
 
@@ -151,26 +181,45 @@ def _prune_rate_buckets(now: float, window: int) -> None:
             _chat_rate_buckets.pop(k, None)
 
 
-def _enforce_chat_rate_limit(request: Request, user_id: str) -> None:
-    """Enforce per-user and per-IP sliding-window limits on /api/chat."""
+def _enforce_rate_limit(
+    request: Request,
+    user_id: str,
+    scope: str,
+    user_limit: int,
+    ip_limit: int,
+    window: int = CHAT_RATE_LIMIT_WINDOW_SECONDS,
+) -> None:
+    """Enforce scoped per-user and per-IP sliding-window rate limits."""
     now = time.monotonic()
     client_ip = _extract_client_ip(request)
     with _chat_rate_lock:
-        _prune_rate_buckets(now, CHAT_RATE_LIMIT_WINDOW_SECONDS)
-        user_retry = _consume_rate_slot(f"user:{user_id}", CHAT_RATE_LIMIT_USER, CHAT_RATE_LIMIT_WINDOW_SECONDS, now)
+        _prune_rate_buckets(now, window)
+        user_retry = _consume_rate_slot(f"{scope}:user:{user_id}", user_limit, window, now)
         if user_retry:
             raise HTTPException(
                 status_code=429,
-                detail="Too many chat requests. Please wait a moment before trying again.",
+                detail="Too many requests. Please wait a moment before trying again.",
                 headers={"Retry-After": str(user_retry)},
             )
-        ip_retry = _consume_rate_slot(f"ip:{client_ip}", CHAT_RATE_LIMIT_IP, CHAT_RATE_LIMIT_WINDOW_SECONDS, now)
+        ip_retry = _consume_rate_slot(f"{scope}:ip:{client_ip}", ip_limit, window, now)
         if ip_retry:
             raise HTTPException(
                 status_code=429,
                 detail="Too many requests from this network. Please slow down.",
                 headers={"Retry-After": str(ip_retry)},
             )
+
+
+def _enforce_chat_rate_limit(request: Request, user_id: str) -> None:
+    """Enforce per-user and per-IP sliding-window limits on /api/chat."""
+    _enforce_rate_limit(
+        request,
+        user_id,
+        scope="chat",
+        user_limit=CHAT_RATE_LIMIT_USER,
+        ip_limit=CHAT_RATE_LIMIT_IP,
+        window=CHAT_RATE_LIMIT_WINDOW_SECONDS,
+    )
 
 @app.get("/api/config")
 def get_public_config() -> Dict[str, str]:
@@ -194,8 +243,9 @@ def get_profile(user: UserProfile = Depends(get_current_user)) -> UserProfile:
     return user
 
 @app.post("/api/user/avatar")
-def update_avatar(req: UpdateAvatarRequest, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+def update_avatar(req: UpdateAvatarRequest, request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
     """Update authenticated user's profile picture."""
+    _enforce_rate_limit(request, user.id, "mutation", MUTATION_RATE_LIMIT_USER, MUTATION_RATE_LIMIT_IP)
     if not req.avatar_url or not req.avatar_url.strip():
         raise HTTPException(status_code=400, detail="Avatar URL cannot be empty")
     updated = data_store.update_user_avatar(user.id, req.avatar_url.strip())
@@ -365,8 +415,9 @@ def get_chat_history(user: UserProfile = Depends(get_current_user)) -> List[Chat
     return data_store.get_chat_history(user.id)
 
 @app.post("/api/meal/override")
-def override_meal(req: ManualOverrideRequest, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+def override_meal(req: ManualOverrideRequest, request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
     """Manually update meal portions verifying ownership."""
+    _enforce_rate_limit(request, user.id, "mutation", MUTATION_RATE_LIMIT_USER, MUTATION_RATE_LIMIT_IP)
     updated = data_store.update_meal(req.meal_id, req.model_dump(exclude_unset=True), user_id=user.id)
     if not updated:
         raise HTTPException(status_code=404, detail="Meal not found or unauthorized")
@@ -381,25 +432,30 @@ def delete_meal(meal_id: str, user: UserProfile = Depends(get_current_user)) -> 
     return {"status": "success", "dashboard": data_store.get_dashboard(user.id)}
 
 @app.post("/api/reset")
-def reset_store(user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+def reset_store(request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
     """Reset data for the authenticated user only."""
+    _enforce_rate_limit(request, user.id, "mutation", MUTATION_RATE_LIMIT_USER, MUTATION_RATE_LIMIT_IP)
     data_store.reset_to_default(user.id)
     return {"status": "success", "dashboard": data_store.get_dashboard(user.id)}
 
 
 @app.get("/api/user/export")
-def export_user_data_endpoint(user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+def export_user_data_endpoint(request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
     """Export all personal profile, vitals, meal logs, history, and chat data for the caller."""
+    _enforce_rate_limit(request, user.id, "export", 10, 20)
     return data_store.export_user_data(user.id)
 
 
 @app.delete("/api/user/account")
-def delete_user_account_endpoint(user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+def delete_user_account_endpoint(request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
     """Permanently delete the authenticated user's profile and all nutrition records."""
+    _enforce_rate_limit(request, user.id, "account_delete", 5, 10)
     deleted = data_store.delete_user_account(user.id)
     if not deleted:
         raise HTTPException(status_code=500, detail="Failed to delete account data")
-    ai_interpreter.pending_food_logs.pop(user.id, None)
+    with ai_interpreter._pending_lock:
+        ai_interpreter.pending_food_logs.pop(user.id, None)
+    delete_supabase_auth_user(user.id)
     evict_user_tokens(user.id)
     return {
         "status": "deleted",
@@ -439,8 +495,8 @@ if os.path.exists(LANDING_DIR):
     app.mount("/landing-static", StaticFiles(directory=LANDING_DIR, html=True), name="landing-static")
 
     @app.get("/landing")
-    def serve_landing() -> FileResponse:
-        """Serve the Macroly premium marketing landing page."""
-        return FileResponse(os.path.join(LANDING_DIR, "index.html"))
+    def serve_landing() -> RedirectResponse:
+        """Redirect /landing to the mounted landing static root so relative assets resolve."""
+        return RedirectResponse(url="/landing-static/")
 
 

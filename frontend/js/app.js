@@ -11,6 +11,11 @@ document.addEventListener("DOMContentLoaded", () => {
       .replace(/'/g, "&#39;");
   }
 
+  function escapeRegex(str) {
+    if (str === null || str === undefined) return "";
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
   // DOM Elements
   const dashboardView = document.getElementById("dashboardView");
   const chatView = document.getElementById("chatView");
@@ -560,10 +565,10 @@ document.addEventListener("DOMContentLoaded", () => {
       card.innerHTML = `
         <div class="meal-card-top">
           <div class="meal-card-thumb">
-            <img src="${thumbSrc}" alt="${escapeHtml(meal.title)}" onerror="this.src='assets/quinoa_bowl.jpg'">
+            <img src="${thumbSrc}" alt="${escapeHtml(meal.title)}">
           </div>
           <div class="meal-card-details">
-            <div class="meal-time-tag">${escapeHtml(meal.meal_type)}${meal.subtitle ? ` • ${escapeHtml(meal.subtitle.replace(new RegExp('^' + meal.meal_type + '\\s*(?:•\\s*)?', 'i'), '').trim())}` : ""}</div>
+            <div class="meal-time-tag">${escapeHtml(meal.meal_type)}${meal.subtitle ? ` • ${escapeHtml(meal.subtitle.replace(new RegExp('^' + escapeRegex(meal.meal_type) + '\\s*(?:•\\s*)?', 'i'), '').trim())}` : ""}</div>
             <div class="meal-item-name">${escapeHtml(meal.title)}</div>
             <div class="meal-item-cals">${meal.total_calories} kcal</div>
           </div>
@@ -581,7 +586,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 <line x1="17" y1="16" x2="23" y2="16"/>
               </svg>
             </button>
-            <button class="meal-action-btn delete-meal-trigger" data-id="${meal.id}" title="Delete meal">
+            <button class="meal-action-btn delete-meal-trigger" data-id="${escapeHtml(meal.id)}" title="Delete meal">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="3 6 5 6 21 6"></polyline>
                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -606,6 +611,13 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
         </div>
       `;
+
+      const thumbImg = card.querySelector(".meal-card-thumb img");
+      if (thumbImg) {
+        thumbImg.addEventListener("error", () => {
+          thumbImg.src = "assets/quinoa_bowl.jpg";
+        }, { once: true });
+      }
 
       card.querySelector(".edit-meal-trigger").addEventListener("click", () => {
         openOverrideModal(meal);
@@ -1155,7 +1167,7 @@ document.addEventListener("DOMContentLoaded", () => {
             Macroly AI • Just now
           </div>
           <div class="ai-dialogue-text">
-            Hi ${firstName}! 👋 Welcome to Macroly. Tell me or speak what you ate today (e.g. <i>"2 boiled eggs and avocado sourdough"</i>), and I will calculate your calories and nutrition goals immediately!
+            Hi ${escapeHtml(firstName)}! 👋 Welcome to Macroly. Tell me or speak what you ate today (e.g. <i>"2 boiled eggs and avocado sourdough"</i>), and I will calculate your calories and nutrition goals immediately!
           </div>
         </div>
       `;
@@ -1401,7 +1413,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <div class="chat-meal-card">
           <div class="chat-meal-card-top">
             <span class="chat-meal-food-icon">🍽️</span>
-            <button class="chat-card-edit-btn" id="edit_${m.id}">
+            <button class="chat-card-edit-btn" id="edit_${escapeHtml(m.id)}">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
               Edit
             </button>
@@ -1409,7 +1421,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="chat-meal-heading">${escapeHtml(m.title || m.food_name || "Custom Meal")}</div>
           <div class="chat-meal-badges-line">
             <span class="tag-meal-type">${escapeHtml(m.meal_type)}</span>
-            ${m.subtitle ? `<span class="tag-meal-subtitle">• ${escapeHtml(m.subtitle.replace(new RegExp('^' + m.meal_type + '\\s*(?:•\\s*)?', 'i'), '').trim())}</span>` : ""}
+            ${m.subtitle ? `<span class="tag-meal-subtitle">• ${escapeHtml(m.subtitle.replace(new RegExp('^' + escapeRegex(m.meal_type) + '\\s*(?:•\\s*)?', 'i'), '').trim())}</span>` : ""}
           </div>
           <div class="chat-meal-cals-big">
             ${m.total_calories} <span>kcal</span>
@@ -1448,7 +1460,7 @@ document.addEventListener("DOMContentLoaded", () => {
               else if (opt.toLowerCase().includes("snack")) emoji = "🍎";
               else if (opt.toLowerCase().includes("cheat")) emoji = "🍕";
               else if (opt.toLowerCase().includes("dinner")) emoji = "🍲";
-              return `<button type="button" class="meal-prompt-btn" data-meal="${opt}">${emoji} ${opt}</button>`;
+              return `<button type="button" class="meal-prompt-btn" data-meal="${escapeHtml(opt)}">${emoji} ${escapeHtml(opt)}</button>`;
             }).join("")}
           </div>
         </div>
@@ -2057,6 +2069,41 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function isValidAuthCallbackUrl(urlString) {
+    if (typeof urlString !== "string" || !urlString.trim()) return false;
+    try {
+      const parsed = new URL(urlString);
+      return parsed.protocol === "com.macroly.app:" && parsed.hostname === "auth-callback";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  async function ensureSupabaseClient() {
+    if (supabaseClient) return supabaseClient;
+    if (!window.supabase) return null;
+
+    const config = await api.getConfig();
+    if (!config?.supabase_url || !config?.supabase_anon_key) return null;
+
+    supabaseClient = window.supabase.createClient(
+      config.supabase_url,
+      config.supabase_anon_key,
+      { auth: { flowType: "pkce" } }
+    );
+
+    supabaseClient.auth.onAuthStateChange(async (event, session) => {
+      if (session && session.access_token) {
+        await handleAuthSuccess(session.access_token);
+      } else if (!api.getAuthToken()) {
+        dismissProfileLoadingOverlay();
+        showAuthOverlay();
+      }
+    });
+
+    return supabaseClient;
+  }
+
   function initCapacitorAuthDeepLinking() {
     if (typeof window !== "undefined" && window.Capacitor?.Plugins?.App) {
       window.Capacitor.Plugins.App.addListener("appUrlOpen", async (event) => {
@@ -2071,7 +2118,7 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         }
 
-        if (event.url.includes("com.macroly.app://auth-callback") || event.url.includes("auth-callback")) {
+        if (isValidAuthCallbackUrl(event.url)) {
           await handleAuthDeepLink(event.url);
         }
       });
@@ -2080,63 +2127,80 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function handleAuthDeepLink(urlString) {
     try {
+      if (!isValidAuthCallbackUrl(urlString)) {
+        throw new Error("Invalid authentication callback URL");
+      }
+
       showProfileLoadingOverlay({ status: "Finalizing Google Sign-In..." });
       clearAuthError();
 
-      // 1. Hash Fragment flow: com.macroly.app://auth-callback#access_token=...&refresh_token=...
-      if (urlString.includes("#")) {
-        const hash = urlString.substring(urlString.indexOf("#") + 1);
-        const params = new URLSearchParams(hash);
-        const accessToken = params.get("access_token");
-        const refreshToken = params.get("refresh_token");
+      const parsedUrl = new URL(urlString);
+      const client = await ensureSupabaseClient();
+      if (!client) {
+        throw new Error("Authentication client is unavailable");
+      }
+
+      // 1. PKCE Query parameter flow: com.macroly.app://auth-callback?code=...
+      const code = parsedUrl.searchParams.get("code");
+      if (code) {
+        if (!client.auth?.exchangeCodeForSession) {
+          throw new Error("PKCE code exchange is unavailable");
+        }
+        const { data, error } = await client.auth.exchangeCodeForSession(code);
+        if (error) throw error;
+        const verifiedToken = data?.session?.access_token;
+        if (!verifiedToken) {
+          throw new Error("Session verification failed");
+        }
+        await handleAuthSuccess(verifiedToken);
+        clearAuthError();
+        return;
+      }
+
+      // 2. Hash Fragment flow fallback: com.macroly.app://auth-callback#access_token=...&refresh_token=...
+      const hashStr = parsedUrl.hash.startsWith("#") ? parsedUrl.hash.slice(1) : "";
+      if (hashStr) {
+        const hashParams = new URLSearchParams(hashStr);
+        const accessToken = hashParams.get("access_token");
+        const refreshToken = hashParams.get("refresh_token");
 
         if (accessToken) {
-          if (supabaseClient && refreshToken) {
-            try {
-              await supabaseClient.auth.setSession({
-                access_token: accessToken,
-                refresh_token: refreshToken
-              });
-            } catch (err) {
-              console.warn("setSession error:", err);
-            }
+          if (!refreshToken || !client.auth?.setSession) {
+            throw new Error("Incomplete authentication session");
           }
-          await handleAuthSuccess(accessToken);
+          const { data, error } = await client.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken
+          });
+          if (error) throw error;
+          const verifiedToken = data?.session?.access_token;
+          if (!verifiedToken) {
+            throw new Error("Session verification failed");
+          }
+          await handleAuthSuccess(verifiedToken);
           clearAuthError();
           return;
         }
-      }
 
-      // 2. PKCE Query parameter flow: com.macroly.app://auth-callback?code=...
-      if (urlString.includes("code=")) {
-        const qIndex = urlString.indexOf("?");
-        if (qIndex !== -1) {
-          const query = urlString.substring(qIndex + 1).split("#")[0];
-          const params = new URLSearchParams(query);
-          const code = params.get("code");
-          if (code && supabaseClient?.auth?.exchangeCodeForSession) {
-            const { data, error } = await supabaseClient.auth.exchangeCodeForSession(code);
-            if (error) throw error;
-            if (data?.session?.access_token) {
-              await handleAuthSuccess(data.session.access_token);
-              clearAuthError();
-              return;
-            }
-          }
-        }
-      }
-
-      // 3. Error parameter check
-      if (urlString.includes("error_description=")) {
-        const params = new URLSearchParams(urlString.split("?")[1] || urlString.split("#")[1] || "");
-        const desc = params.get("error_description");
-        if (desc) {
+        const hashErrDesc = hashParams.get("error_description");
+        if (hashErrDesc) {
           dismissProfileLoadingOverlay();
           showAuthOverlay();
-          showAuthError(decodeURIComponent(desc));
+          showAuthError(hashErrDesc);
           return;
         }
       }
+
+      // 3. Query error parameter check
+      const queryErrDesc = parsedUrl.searchParams.get("error_description");
+      if (queryErrDesc) {
+        dismissProfileLoadingOverlay();
+        showAuthOverlay();
+        showAuthError(queryErrDesc);
+        return;
+      }
+
+      throw new Error("No valid authentication credential found in callback");
     } catch (err) {
       console.error("Deep link auth error:", err);
       dismissProfileLoadingOverlay();
@@ -2156,19 +2220,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // 1. Initialize Supabase Client IMMEDIATELY with config/fallback so auth is instant!
     try {
-      const config = await api.getConfig();
-      if (window.supabase && config.supabase_url && config.supabase_anon_key) {
-        supabaseClient = window.supabase.createClient(config.supabase_url, config.supabase_anon_key);
-
-        supabaseClient.auth.onAuthStateChange(async (event, session) => {
-          if (session && session.access_token) {
-            await handleAuthSuccess(session.access_token);
-          } else if (!api.getAuthToken()) {
-            dismissProfileLoadingOverlay();
-            showAuthOverlay();
-          }
-        });
-      }
+      await ensureSupabaseClient();
     } catch (e) {
       console.warn("Immediate Supabase init error:", e);
     }
@@ -2296,10 +2348,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       if (!supabaseClient) {
         try {
-          const cfg = await api.getConfig();
-          if (window.supabase && cfg.supabase_url && cfg.supabase_anon_key) {
-            supabaseClient = window.supabase.createClient(cfg.supabase_url, cfg.supabase_anon_key);
-          }
+          await ensureSupabaseClient();
         } catch (e) {}
         if (!supabaseClient) {
           showAuthError("Cloud service could not be contacted. Please verify internet connection.");

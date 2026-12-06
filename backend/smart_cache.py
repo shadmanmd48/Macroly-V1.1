@@ -280,53 +280,44 @@ class SmartCache:
 
     def save(self, name: str, quantity: float, unit: str, calories: int, protein: float, carbs: float, fats: float, tags: str = ""):
         key = normalize_key(name)
+        if not key or len(key) > 120 or quantity <= 0 or calories <= 0:
+            return
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
-            unit_scale = 1.0 / quantity if quantity > 0 else 1.0
+            unit_scale = 1.0 / quantity
 
             if self.use_postgres:
                 cursor.execute("""
                 INSERT INTO food_cache (food_key, name, serving_unit, serving_qty, calories, protein, carbs, fats, tags, hit_count)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
-                ON CONFLICT (food_key) DO UPDATE SET
-                    calories = EXCLUDED.calories,
-                    protein = EXCLUDED.protein,
-                    carbs = EXCLUDED.carbs,
-                    fats = EXCLUDED.fats,
-                    hit_count = food_cache.hit_count + 1
+                ON CONFLICT (food_key) DO NOTHING
                 """, (
                     key,
-                    name.title(),
-                    unit,
+                    name.title()[:120],
+                    unit[:40],
                     1.0,
                     round(calories * unit_scale),
                     round(protein * unit_scale, 1),
                     round(carbs * unit_scale, 1),
                     round(fats * unit_scale, 1),
-                    tags
+                    tags[:64]
                 ))
             else:
                 cursor.execute("""
-                INSERT INTO food_cache (food_key, name, serving_unit, serving_qty, calories, protein, carbs, fats, tags, hit_count)
+                INSERT OR IGNORE INTO food_cache (food_key, name, serving_unit, serving_qty, calories, protein, carbs, fats, tags, hit_count)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                ON CONFLICT(food_key) DO UPDATE SET
-                    calories=excluded.calories,
-                    protein=excluded.protein,
-                    carbs=excluded.carbs,
-                    fats=excluded.fats,
-                    hit_count=food_cache.hit_count + 1
                 """, (
                     key,
-                    name.title(),
-                    unit,
+                    name.title()[:120],
+                    unit[:40],
                     1.0,
                     round(calories * unit_scale),
                     round(protein * unit_scale, 1),
                     round(carbs * unit_scale, 1),
                     round(fats * unit_scale, 1),
-                    tags
+                    tags[:64]
                 ))
             conn.commit()
         except Exception as e:

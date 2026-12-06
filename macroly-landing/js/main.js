@@ -103,8 +103,15 @@ function showApkDownloadToast() {
         <div style="font-weight:700;color:#C5F467;">Android APK Package</div>
         <div style="font-size:0.82rem;color:#B4C7BA;">Macroly v1.1.2 build is compiling for download!</div>
       </div>
-      <button style="margin-left:12px;color:#7E9786;cursor:pointer;" onclick="this.parentElement.style.opacity=0;setTimeout(()=>this.parentElement.remove(),350);">✕</button>
+      <button type="button" class="toast-close-btn" style="margin-left:12px;color:#7E9786;cursor:pointer;">✕</button>
     `;
+    const closeBtn = toast.querySelector(".toast-close-btn");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => {
+        toast.style.opacity = "0";
+        setTimeout(() => toast.remove(), 350);
+      });
+    }
     document.body.appendChild(toast);
   }
 

@@ -3,8 +3,9 @@ import re
 import json
 import math
 import logging
+import threading
 from typing import Dict, Any, List, Optional, Tuple
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from backend.models import FoodItem, MealLog, ChatMessage, WorkoutLog
 from backend.nutrition_service import nutrition_service
@@ -98,8 +99,9 @@ class AIInterpreter:
         self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         self.last_meal: Optional[MealLog] = None
         self.conversation_context: Dict[str, Any] = {}
-        # Multi-user isolated pending food logs waiting for category selection
+        # Thread-safe multi-user isolated pending food logs waiting for category selection
         self.pending_food_logs: Dict[str, Dict[str, Any]] = {}
+        self._pending_lock = threading.Lock()
 
     def classify_intent(self, user_text: str, current_meals: Optional[List[MealLog]] = None) -> str:
         """
@@ -227,23 +229,27 @@ class AIInterpreter:
         text_lower = clean_text.lower()
 
         # 1. Cancel pending food log
-        if re.search(r'\b(?:cancel|never\s*mind|clear|abort|stop|don\'?t\s+log)\b', text_lower) and user_id in self.pending_food_logs:
-            self.pending_food_logs.pop(user_id, None)
-            return {
-                "intent": INTENT_NOT_FOOD_RELATED,
-                "type": "not_food_related",
-                "reply_text": "Cancelled! What else would you like to log or ask?"
-            }
+        if re.search(r'\b(?:cancel|never\s*mind|clear|abort|stop|don\'?t\s+log)\b', text_lower):
+            with self._pending_lock:
+                had_pending = self.pending_food_logs.pop(user_id, None) is not None
+            if had_pending:
+                return {
+                    "intent": INTENT_NOT_FOOD_RELATED,
+                    "type": "not_food_related",
+                    "reply_text": "Cancelled! What else would you like to log or ask?"
+                }
 
         # 2. Category selection for pending food log
         selected_type = (context or {}).get("selected_meal_type") or is_category_selection(clean_text)
-        if selected_type and user_id in self.pending_food_logs:
-            pending = self.pending_food_logs.pop(user_id)
-            items = pending["items"]
-            return self._create_meal_from_items(items, selected_type, pending.get("text", user_text), context)
+        if selected_type:
+            with self._pending_lock:
+                pending = self.pending_food_logs.pop(user_id, None)
+            if pending:
+                items = pending["items"]
+                return self._create_meal_from_items(items, selected_type, pending.get("text", user_text), context)
 
         intent = self.classify_intent(user_text, current_meals)
-        logger.info("🎯 [INTENT] Classified message as: '%s' -> %s (user: %s)", user_text, intent, user_id)
+        logger.info("🎯 [INTENT] Classified message (%d chars) -> %s (user: %s)", len(user_text), intent, user_id)
 
         if intent == INTENT_NOT_FOOD_RELATED:
             return self._handle_not_food_related(user_text, context)
@@ -573,6 +579,7 @@ class AIInterpreter:
             duration = int(mins_match.group(1))
             if "hour" in mins_match.group(0) or "hr" in mins_match.group(0):
                 duration = duration * 60
+        duration = max(1, min(duration, 1440))
 
         rate_per_min = 9.0
         activity = "Workout"
@@ -601,6 +608,7 @@ class AIInterpreter:
             burned = int(burned_match.group(1))
         else:
             burned = int(round(rate_per_min * duration))
+        burned = max(0, min(burned, 20000))
 
         logger.info("🏃 [WORKOUT: Rule-Based] Logged %s for %d mins (-%d kcal)", activity, duration, burned)
         return {
@@ -734,7 +742,7 @@ class AIInterpreter:
 
         try:
             from groq import Groq, RateLimitError, APIConnectionError, APIStatusError
-            client = Groq(api_key=api_key)
+            client = Groq(api_key=api_key, timeout=12.0, max_retries=1)
 
             system_prompt = (
                 "You are an expert nutritional food parser. "
@@ -938,18 +946,18 @@ class AIInterpreter:
 
         if is_confident and rule_items:
             items = rule_items
-            logger.info("🔍 [PARSER: Rule-Based] Parsed '%s' -> %s", text, [f"{i.quantity}x {i.name}" for i in items])
+            logger.info("🔍 [PARSER: Rule-Based] Parsed %d items", len(items))
         else:
-            logger.info("⚠️ [PARSER: Rule-Based] Low confidence for '%s'. Calling Groq LLM fallback...", text)
+            logger.info("⚠️ [PARSER: Rule-Based] Low confidence. Calling Groq LLM fallback...")
             groq_res = self._parse_with_groq(text)
             if groq_res and groq_res.get("items"):
                 items = groq_res["items"]
-                logger.info("🤖 [PARSER: Groq LLM] Parsed '%s' -> %s", text, [f"{i.quantity}x {i.name}" for i in items])
+                logger.info("🤖 [PARSER: Groq LLM] Parsed %d items", len(items))
             elif rule_items:
                 items = rule_items
-                logger.warning("⚠️ [PARSER: Best Effort] Fallback to rule-based for '%s'", text)
+                logger.warning("⚠️ [PARSER: Best Effort] Fallback to rule-based (%d items)", len(items))
             else:
-                logger.info("ℹ️ [INTENT] No food items identified for '%s' -> not_food_related", text)
+                logger.info("ℹ️ [INTENT] No food items identified -> not_food_related")
                 return self._handle_not_food_related(text, context)
 
         if not items:
@@ -961,11 +969,20 @@ class AIInterpreter:
             return self._create_meal_from_items(items, explicit_cat, text, context)
 
         # 3. Ask user which meal to log in for (Breakfast, Lunch, Snacks, Cheat Meal, Dinner)
-        self.pending_food_logs[user_id] = {
-            "items": items,
-            "text": text,
-            "timestamp": datetime.now()
-        }
+        now_dt = datetime.now()
+        with self._pending_lock:
+            stale_cutoff = now_dt - timedelta(hours=1)
+            stale_users = [uid for uid, entry in self.pending_food_logs.items() if entry.get("timestamp", now_dt) < stale_cutoff]
+            for uid in stale_users:
+                self.pending_food_logs.pop(uid, None)
+            if len(self.pending_food_logs) >= 1000 and user_id not in self.pending_food_logs:
+                oldest_uid = next(iter(self.pending_food_logs))
+                self.pending_food_logs.pop(oldest_uid, None)
+            self.pending_food_logs[user_id] = {
+                "items": items,
+                "text": text,
+                "timestamp": now_dt
+            }
 
         food_summary = ", ".join(f"{int(i.quantity) if i.quantity.is_integer() else i.quantity}x {i.name}" for i in items)
         return {
@@ -1057,7 +1074,8 @@ class AIInterpreter:
                     if not food_name:
                         food_name = seg
 
-        food_name_clean = food_name.strip()
+        food_name_clean = food_name.strip()[:120]
+        qty = max(0.01, min(float(qty), 1000.0))
         nut = nutrition_service.get_nutrition(food_name_clean, qty, unit)
 
         resolved_unit = unit if unit not in ["serving", "item"] else nut.get("unit", unit)

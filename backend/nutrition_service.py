@@ -153,44 +153,46 @@ class NutritionService:
         1. Check local Smart Cache first.
         2. If missed, query live CalorieNinjas API.
         3. If CalorieNinjas fails/misses, fallback to heuristic catalog.
-        4. Save resolved nutrition to Smart Cache for instant future lookups.
+        4. Persist only verified positive CalorieNinjas results to Smart Cache.
         """
-        # Guard against negative quantities
-        quantity = max(0.0, float(quantity))
+        # Clamp quantity to prevent 0/negative poisoning or overflow
+        quantity = max(0.01, min(float(quantity), 1000.0))
         # Step 1: Check smart_cache
         cached = smart_cache.lookup(food_name, quantity, unit)
         if cached:
-            logger.info("🟢 [CACHE HIT] '%s' (qty: %s %s) -> %d kcal, %sg P, %sg C, %sg F",
-                        food_name, quantity, unit, cached["calories"], cached["protein"], cached["carbs"], cached["fats"])
+            logger.info("🟢 [CACHE HIT] '%s' (qty: %s %s) -> %d kcal",
+                        food_name, quantity, unit, cached["calories"])
             cached["source"] = "Smart Cache"
             return cached
 
         # Step 2: Attempt live CalorieNinjas API
         nutrition = self._fetch_calorieninjas(food_name, quantity, unit)
+        verified_live = bool(nutrition and nutrition.get("calories", 0) > 0)
         if nutrition:
-            logger.info("🔵 [CALORIENINJAS API] '%s' (qty: %s %s) -> %d kcal, %sg P, %sg C, %sg F",
-                        food_name, quantity, unit, nutrition["calories"], nutrition["protein"], nutrition["carbs"], nutrition["fats"])
+            logger.info("🔵 [CALORIENINJAS API] '%s' (qty: %s %s) -> %d kcal",
+                        food_name, quantity, unit, nutrition["calories"])
         else:
-            # Step 3: Heuristic / Estimator Fallback
+            # Step 3: Heuristic / Estimator Fallback (do not pollute shared global cache)
             nutrition = self._resolve_heuristic_or_estimate(food_name, quantity, unit)
-            logger.info("🟡 [HEURISTIC FALLBACK] '%s' (qty: %s %s) -> %d kcal, %sg P, %sg C, %sg F via %s",
-                        food_name, quantity, unit, nutrition["calories"], nutrition["protein"], nutrition["carbs"], nutrition["fats"],
+            logger.info("🟡 [HEURISTIC FALLBACK] '%s' (qty: %s %s) -> %d kcal via %s",
+                        food_name, quantity, unit, nutrition["calories"],
                         nutrition.get("source"))
 
-        # Step 4: Persist to Smart Cache for instant future lookups
-        try:
-            smart_cache.save(
-                name=food_name,
-                quantity=quantity,
-                unit=unit or nutrition.get("unit", "serving"),
-                calories=nutrition["calories"],
-                protein=nutrition["protein"],
-                carbs=nutrition["carbs"],
-                fats=nutrition["fats"],
-                tags=nutrition.get("source", "auto-resolved")
-            )
-        except Exception as e:
-            logger.warning("Could not persist '%s' to smart_cache: %s", food_name, e)
+        # Step 4: Persist only verified API lookups to shared cache
+        if verified_live:
+            try:
+                smart_cache.save(
+                    name=food_name,
+                    quantity=quantity,
+                    unit=unit or nutrition.get("unit", "serving"),
+                    calories=nutrition["calories"],
+                    protein=nutrition["protein"],
+                    carbs=nutrition["carbs"],
+                    fats=nutrition["fats"],
+                    tags=nutrition.get("source", "calorieninjas")
+                )
+            except Exception as e:
+                logger.warning("Could not persist '%s' to smart_cache: %s", food_name, e)
 
         return nutrition
 

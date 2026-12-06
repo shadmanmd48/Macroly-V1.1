@@ -598,6 +598,194 @@ class TestMacrolyFeatures(unittest.TestCase):
         landing_privacy = os.path.join(REPO_ROOT, "macroly-landing", "privacy.html")
         self.assertTrue(os.path.exists(landing_privacy))
 
+    def test_aud010_android_deeplink_and_pkce_hardening(self):
+        """AUD-010: Deep-link intent filter must specify host and app.js must validate callbacks and enforce PKCE."""
+        manifest_path = os.path.join(REPO_ROOT, "android", "app", "src", "main", "AndroidManifest.xml")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest_xml = fh.read()
+        self.assertIn('android:scheme="com.macroly.app"', manifest_xml)
+        self.assertIn('android:host="auth-callback"', manifest_xml)
+
+        app_js_path = os.path.join(REPO_ROOT, "frontend", "js", "app.js")
+        with open(app_js_path, "r", encoding="utf-8") as fh:
+            app_js = fh.read()
+        self.assertIn('flowType: "pkce"', app_js)
+        self.assertIn("isValidAuthCallbackUrl", app_js)
+        self.assertNotIn('console.warn("setSession error:", err);', app_js)
+
+    def test_aud002_elena_email_prefix_no_takeover(self):
+        """AUD-002: Registering with an elena* email must not hijack ELENA_USER_ID."""
+        from backend.database import ELENA_USER_ID
+        self.store.get_or_create_user(ELENA_USER_ID, "elena@macroly.test", "Elena")
+        other = self.store.get_or_create_user("attacker-uuid-123", "elena.attacker@gmail.com", "Attacker")
+        self.assertEqual(other.id, "attacker-uuid-123")
+        self.assertNotEqual(other.id, ELENA_USER_ID)
+
+    def test_aud003_food_cache_poisoning_blocked(self):
+        """AUD-003: Zero-qty rule parse and heuristic fallback must not poison shared food_cache."""
+        from unittest.mock import patch
+        from backend import smart_cache as sc_mod
+        from backend.nutrition_service import nutrition_service
+
+        with patch.object(self.ai, "_parse_with_groq", return_value=None), patch.object(
+            nutrition_service, "_fetch_calorieninjas", return_value=None
+        ):
+            item = self.ai._parse_single_item("0 unlisted_audit_drink")
+        self.assertIsNotNone(item)
+        self.assertGreater(item.quantity, 0.0)
+        # Heuristic fallback must not be saved to food_cache
+        self.assertIsNone(sc_mod.smart_cache.lookup("unlisted_audit_drink"))
+
+    def test_aud004_client_ip_extraction_and_endpoint_limits(self):
+        """AUD-004: _extract_client_ip must skip trusted proxy hop instead of returning proxy IP."""
+        from types import SimpleNamespace
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        from backend.auth import get_current_user
+
+        req_two_hops = SimpleNamespace(headers={"x-forwarded-for": "203.0.113.5, 10.0.0.1"}, client=SimpleNamespace(host="127.0.0.1"))
+        self.assertEqual(main_mod._extract_client_ip(req_two_hops), "203.0.113.5")
+
+        req_spoofed = SimpleNamespace(headers={"x-forwarded-for": "1.1.1.1, 203.0.113.5, 10.0.0.1"}, client=SimpleNamespace(host="127.0.0.1"))
+        self.assertEqual(main_mod._extract_client_ip(req_spoofed), "203.0.113.5")
+
+        client = TestClient(main_mod.app)
+        user_prof = self.store.get_user(self.user_a)
+        orig_store = main_mod.data_store
+        orig_mut_limit = main_mod.MUTATION_RATE_LIMIT_USER
+        try:
+            main_mod.data_store = self.store
+            main_mod._chat_rate_buckets.clear()
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_prof
+            for _ in range(10):
+                self.assertEqual(client.get("/api/user/export").status_code, 200)
+            self.assertEqual(client.get("/api/user/export").status_code, 429)
+        finally:
+            main_mod.MUTATION_RATE_LIMIT_USER = orig_mut_limit
+            main_mod._chat_rate_buckets.clear()
+            main_mod.data_store = orig_store
+            main_mod.app.dependency_overrides.clear()
+
+    def test_aud005_supabase_cdn_pinned_with_sri_and_strict_csp(self):
+        """AUD-005: App index.html must pin exact Supabase JS version with SRI and CSP must omit unsafe-inline in script-src."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        index_path = os.path.join(REPO_ROOT, "frontend", "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        self.assertIn("@supabase/supabase-js@2.120.0/dist/umd/supabase.min.js", html_src)
+        self.assertIn("integrity=\"sha384-", html_src)
+        self.assertNotIn("HealthKit", html_src)
+
+        csp = TestClient(main_mod.app).get("/").headers.get("content-security-policy", "")
+        script_src = [d.strip() for d in csp.split(";") if d.strip().startswith("script-src")][0]
+        self.assertNotIn("'unsafe-inline'", script_src)
+
+    def test_aud006_workout_clamped(self):
+        """AUD-006: Rule-based workout logging must clamp huge durations and calories."""
+        res = self.ai._handle_workout("ran for 999999999999 mins")
+        self.assertLessEqual(res["duration_mins"], 1440)
+        self.assertLessEqual(res["calories_burned"], 20000)
+
+    def test_aud007_override_meal_returns_200_and_validates(self):
+        """AUD-007/012: POST /api/meal/override must return 200 after update and reject invalid meal_type."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        from backend.auth import get_current_user
+
+        self.store.add_meal(
+            MealLog(id="meal_ov_1", title="Plain Egg", meal_type="Breakfast", timestamp="8:00 AM", total_calories=72, items=[]),
+            user_id=self.user_a,
+        )
+        orig_store = main_mod.data_store
+        user_a_prof = self.store.get_user(self.user_a)
+        user_b_prof = self.store.get_user(self.user_b)
+        client = TestClient(main_mod.app)
+        try:
+            main_mod.data_store = self.store
+            main_mod._chat_rate_buckets.clear()
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_a_prof
+
+            ok_resp = client.post("/api/meal/override", json={"meal_id": "meal_ov_1", "total_calories": 150, "meal_type": "Lunch"})
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertEqual(ok_resp.json()["meal"]["total_calories"], 150)
+
+            bad_type = client.post("/api/meal/override", json={"meal_id": "meal_ov_1", "meal_type": "DROP TABLE"})
+            self.assertEqual(bad_type.status_code, 422)
+
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_b_prof
+            idor_resp = client.post("/api/meal/override", json={"meal_id": "meal_ov_1", "total_calories": 1})
+            self.assertEqual(idor_resp.status_code, 404)
+        finally:
+            main_mod._chat_rate_buckets.clear()
+            main_mod.data_store = orig_store
+            main_mod.app.dependency_overrides.clear()
+
+    def test_aud008_account_deletion_blocks_resurrection(self):
+        """AUD-008: Deleted user cannot silently resurrect profile via /api/dashboard or stale token."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        import backend.database as db_mod
+        from backend.auth import get_current_user, verify_supabase_token, _TOKEN_CACHE
+
+        orig_main_store = main_mod.data_store
+        orig_db_store = db_mod.data_store
+        user_b_prof = self.store.get_user(self.user_b)
+        client = TestClient(main_mod.app)
+        try:
+            main_mod.data_store = self.store
+            db_mod.data_store = self.store
+            main_mod._chat_rate_buckets.clear()
+            _TOKEN_CACHE["stale_tok_b"] = (user_b_prof, 9999999999.0)
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_b_prof
+
+            self.assertEqual(client.delete("/api/user/account").status_code, 200)
+            self.assertEqual(client.get("/api/dashboard").status_code, 401)
+            self.assertTrue(self.store.is_token_revoked(self.user_b, 1700000000))
+            _TOKEN_CACHE["stale_tok_b"] = (user_b_prof, 9999999999.0)
+            with self.assertRaises(Exception):
+                verify_supabase_token("stale_tok_b")
+        finally:
+            _TOKEN_CACHE.pop("stale_tok_b", None)
+            main_mod._chat_rate_buckets.clear()
+            main_mod.data_store = orig_main_store
+            db_mod.data_store = orig_db_store
+            main_mod.app.dependency_overrides.clear()
+
+    def test_aud009_avatar_url_scheme_and_base64_validation(self):
+        """AUD-009: UpdateAvatarRequest rejects javascript:/svg and allows valid https:// or raster data URIs >1024."""
+        from pydantic import ValidationError
+        from backend.models import UpdateAvatarRequest
+
+        with self.assertRaises(ValidationError):
+            UpdateAvatarRequest(avatar_url="javascript:alert(1)")
+        with self.assertRaises(ValidationError):
+            UpdateAvatarRequest(avatar_url="data:image/svg+xml;base64,PHN2Zz4=")
+        with self.assertRaises(ValidationError):
+            UpdateAvatarRequest(avatar_url="http://insecure.example/a.png")
+
+        b64_ok = UpdateAvatarRequest(avatar_url="data:image/png;base64," + ("A" * 2048))
+        self.assertTrue(b64_ok.avatar_url.startswith("data:image/png;base64,"))
+        https_ok = UpdateAvatarRequest(avatar_url="https://example.com/avatar.jpg")
+        self.assertEqual(https_ok.avatar_url, "https://example.com/avatar.jpg")
+
+    def test_aud015_seed_elena_sqlite_row_safe(self):
+        """AUD-015: _seed_elena works with sqlite3.Row cursor when ENABLE_DEMO_AUTH=true."""
+        orig_demo = os.environ.get("ENABLE_DEMO_AUTH")
+        try:
+            os.environ["ENABLE_DEMO_AUTH"] = "true"
+            conn = self.store.get_connection()
+            self.store._seed_elena(conn.cursor(), is_pg=False)
+            conn.commit()
+            conn.close()
+            self.assertIsNotNone(self.store.get_user("86759b8f-d1fd-4f9a-9e3d-a93bf143c10b"))
+        finally:
+            if orig_demo is None:
+                os.environ.pop("ENABLE_DEMO_AUTH", None)
+            else:
+                os.environ["ENABLE_DEMO_AUTH"] = orig_demo
+
 if __name__ == "__main__":
     unittest.main()
 
