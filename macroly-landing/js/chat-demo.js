@@ -3,6 +3,16 @@
    Realistic Natural Language Conversational Meal Logging & Corrections
    ============================================================================= */
 
+function escapeDemoHtml(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   initChatDemoSection2();
   initCorrectionDemoSection4();
@@ -178,8 +188,8 @@ function initChatDemoSection2() {
         const userBubble = document.createElement("div");
         userBubble.className = "chat-bubble chat-bubble-user dynamic-demo-bubble";
         userBubble.innerHTML = `
-          ${currentMeal.userText}
-          <div class="chat-time">${getCurrentTimeString()}</div>
+          ${escapeDemoHtml(currentMeal.userText)}
+          <div class="chat-time">${escapeDemoHtml(getCurrentTimeString())}</div>
         `;
         chatContainer.appendChild(userBubble);
         chatContainer.scrollTop = chatContainer.scrollHeight;
@@ -207,8 +217,8 @@ function initChatDemoSection2() {
           const aiBubble = document.createElement("div");
           aiBubble.className = "chat-bubble chat-bubble-ai dynamic-demo-bubble";
           aiBubble.innerHTML = `
-            ${currentMeal.aiText}
-            <div class="chat-time">${getCurrentTimeString()}</div>
+            ${escapeDemoHtml(currentMeal.aiText)}
+            <div class="chat-time">${escapeDemoHtml(getCurrentTimeString())}</div>
           `;
           chatContainer.appendChild(aiBubble);
           chatContainer.scrollTop = chatContainer.scrollHeight;
@@ -229,14 +239,14 @@ function initChatDemoSection2() {
           card.style.opacity = "1";
           card.innerHTML = `
             <div class="parsed-meal-header">
-              <span class="meal-badge">${currentMeal.badge}</span>
+              <span class="meal-badge">${escapeDemoHtml(currentMeal.badge)}</span>
               <span class="parsed-cal-counter" style="font-size:0.8rem;font-weight:800;color:var(--color-emerald);">0 kcal</span>
             </div>
             <div class="parsed-items-list">
               ${currentMeal.items.map(item => `
                 <div class="parsed-item-row">
-                  <span class="item-name-qty">${item.name}</span>
-                  <span class="item-macros-brief">${item.macro}</span>
+                  <span class="item-name-qty">${escapeDemoHtml(item.name)}</span>
+                  <span class="item-macros-brief">${escapeDemoHtml(item.macro)}</span>
                 </div>
               `).join("")}
             </div>

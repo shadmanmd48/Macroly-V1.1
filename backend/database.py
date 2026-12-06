@@ -1,6 +1,8 @@
 import os
 import json
+import time
 import logging
+import threading
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
@@ -102,11 +104,21 @@ BASELINE_MEALS = [
     }
 ]
 
+def _first_col(row: Any) -> int:
+    """Extract the first integer column from tuple, sqlite3.Row, or RealDictRow results."""
+    if not row:
+        return 0
+    if isinstance(row, dict):
+        return int(next(iter(row.values()), 0) or 0)
+    return int(row[0] or 0)
+
+
 class DataStore:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path
         self.use_postgres = is_postgres() if db_path is None else False
         self.chat_histories: Dict[str, List[ChatMessage]] = {}
+        self._chat_lock = threading.Lock()
         # Initialize tables & seed baseline
         self.init_db()
 
@@ -221,6 +233,13 @@ class DataStore:
                 """)
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_daily_history_user ON daily_history(user_id);")
 
+                cursor.execute("""
+                CREATE TABLE IF NOT EXISTS deleted_accounts (
+                    user_id VARCHAR(255) PRIMARY KEY,
+                    revoked_before DOUBLE PRECISION NOT NULL
+                );
+                """)
+
                 # Seed Elena test account if not present
                 self._seed_elena(cursor, is_pg=True)
 
@@ -334,6 +353,13 @@ class DataStore:
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_daily_history_user ON daily_history(user_id);")
 
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS deleted_accounts (
+            user_id TEXT PRIMARY KEY,
+            revoked_before REAL NOT NULL
+        );
+        """)
+
         self._seed_elena(cursor, is_pg=False)
 
         conn.commit()
@@ -353,8 +379,7 @@ class DataStore:
         today_ist = get_ist_today_str()
         # 1. Seed Elena user
         cursor.execute(f"SELECT COUNT(*) FROM users WHERE id = {placeholder}", (ELENA_USER_ID,))
-        row = cursor.fetchone()
-        count = row[0] if (isinstance(row, (tuple, list))) else (list(row.values())[0] if row else 0)
+        count = _first_col(cursor.fetchone())
         if count == 0:
             if is_pg:
                 cursor.execute("""
@@ -370,8 +395,7 @@ class DataStore:
 
         # 2. Seed Elena vitals
         cursor.execute(f"SELECT COUNT(*) FROM user_vitals WHERE user_id = {placeholder}", (ELENA_USER_ID,))
-        row = cursor.fetchone()
-        count = row[0] if (isinstance(row, (tuple, list))) else (list(row.values())[0] if row else 0)
+        count = _first_col(cursor.fetchone())
         if count == 0:
             if is_pg:
                 cursor.execute("""
@@ -387,8 +411,7 @@ class DataStore:
 
         # 3. Seed Elena meals
         cursor.execute(f"SELECT COUNT(*) FROM meal_logs WHERE user_id = {placeholder}", (ELENA_USER_ID,))
-        row = cursor.fetchone()
-        count = row[0] if (isinstance(row, (tuple, list))) else (list(row.values())[0] if row else 0)
+        count = _first_col(cursor.fetchone())
         if count == 0:
             for m in BASELINE_MEALS:
                 if is_pg:
@@ -413,8 +436,7 @@ class DataStore:
 
         # 4. Seed Elena history for previous 2 days
         cursor.execute(f"SELECT COUNT(*) FROM daily_history WHERE user_id = {placeholder}", (ELENA_USER_ID,))
-        row = cursor.fetchone()
-        count = row[0] if (isinstance(row, (tuple, list))) else (list(row.values())[0] if row else 0)
+        count = _first_col(cursor.fetchone())
         if count == 0:
             y_date = (get_ist_now() - timedelta(days=1)).strftime("%Y-%m-%d")
             y_label = (get_ist_now() - timedelta(days=1)).strftime("%A, %b %d")
@@ -477,6 +499,67 @@ class DataStore:
             logger.error("Error fetching user %s: %s", user_id, e)
             return None
 
+    def is_account_deleted(self, user_id: str) -> bool:
+        """Check whether user_id has an active deletion tombstone."""
+        placeholder = "%s" if self.use_postgres else "?"
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(f"SELECT revoked_before FROM deleted_accounts WHERE user_id = {placeholder}", (user_id,))
+            row = cursor.fetchone()
+            return bool(row)
+        except Exception:
+            return False
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def is_token_revoked(self, user_id: str, token_iat: Optional[Any]) -> bool:
+        """Return True if user_id was deleted at or after token_iat (or has no newer signup)."""
+        placeholder = "%s" if self.use_postgres else "?"
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(f"SELECT revoked_before FROM deleted_accounts WHERE user_id = {placeholder}", (user_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            revoked_before = float(list(row.values())[0] if isinstance(row, dict) else row[0])
+            if isinstance(token_iat, (int, float)):
+                return float(token_iat) <= revoked_before
+            return True
+        except Exception:
+            return False
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def clear_account_deletion(self, user_id: str) -> None:
+        """Remove deletion tombstone when a brand-new verified signup occurs."""
+        placeholder = "%s" if self.use_postgres else "?"
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(f"DELETE FROM deleted_accounts WHERE user_id = {placeholder}", (user_id,))
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def get_or_create_user(self, user_id: str, email: str, display_name: str = "User", avatar_url: Optional[str] = None) -> UserProfile:
         """Fetch user profile or create new one with sensible generic defaults."""
         user = self.get_user(user_id)
@@ -487,11 +570,7 @@ class DataStore:
                 user.avatar_url = avatar_url
             return user
 
-        # Map Elena backwards compatibility
-        if user_id == "Elena" or (email and email.lower().startswith("elena")):
-            user = self.get_user(ELENA_USER_ID)
-            if user:
-                return user
+        self.clear_account_deletion(user_id)
 
         placeholder = "%s" if self.use_postgres else "?"
         # Sensible generic defaults for new users
@@ -517,7 +596,7 @@ class DataStore:
                 """, (user_id, email, display_name, default_cal, default_p, default_c, default_f, avatar_url, 0))
             conn.commit()
             conn.close()
-            logger.info("Created user profile for %s (%s)", display_name, user_id)
+            logger.info("Created user profile (%s)", user_id)
         except Exception as e:
             logger.error("Error creating user %s: %s", user_id, e)
 
@@ -679,12 +758,14 @@ class DataStore:
             return current
 
     def log_workout(self, user_id: str, duration_mins: int, calories_burned: int):
-        """Add workout minutes and burned calories for the authenticated user."""
+        """Add bounded workout minutes and burned calories for the authenticated user."""
         if user_id == "Elena":
             user_id = ELENA_USER_ID
+        safe_duration = max(1, min(int(duration_mins), 1440))
+        safe_burned = max(0, min(int(calories_burned), 20000))
         current = self.get_vitals(user_id)
-        new_mins = current.workout_mins + duration_mins
-        new_kcal = current.workout_kcal + calories_burned
+        new_mins = min(current.workout_mins + safe_duration, 2_000_000_000)
+        new_kcal = min(current.workout_kcal + safe_burned, 2_000_000_000)
         placeholder = "%s" if self.use_postgres else "?"
         try:
             conn = self.get_connection()
@@ -785,23 +866,24 @@ class DataStore:
             image_url=image_url
         )
 
-    def get_all_meals(self, user_id: str, date_str: Optional[str] = None) -> List[MealLog]:
+    def get_all_meals(self, user_id: str, date_str: Optional[str] = None, limit: int = 500) -> List[MealLog]:
         """Fetch meal logs directly for the specified user, optionally filtering by date."""
         if user_id == "Elena":
             user_id = ELENA_USER_ID
+        safe_limit = max(1, min(int(limit), 1000))
         placeholder = "%s" if self.use_postgres else "?"
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
             if date_str is not None:
                 cursor.execute(
-                    f"SELECT * FROM meal_logs WHERE user_id = {placeholder} AND (date_str = {placeholder} OR (date_str IS NULL AND {placeholder} = '{get_ist_today_str()}')) ORDER BY created_at ASC",
-                    (user_id, date_str, date_str)
+                    f"SELECT * FROM meal_logs WHERE user_id = {placeholder} AND (date_str = {placeholder} OR (date_str IS NULL AND {placeholder} = '{get_ist_today_str()}')) ORDER BY created_at ASC LIMIT {placeholder}",
+                    (user_id, date_str, date_str, safe_limit)
                 )
             else:
                 cursor.execute(
-                    f"SELECT * FROM meal_logs WHERE user_id = {placeholder} ORDER BY created_at ASC",
-                    (user_id,)
+                    f"SELECT * FROM meal_logs WHERE user_id = {placeholder} ORDER BY created_at ASC LIMIT {placeholder}",
+                    (user_id, safe_limit)
                 )
             rows = cursor.fetchall()
             conn.close()
@@ -811,23 +893,19 @@ class DataStore:
             return []
 
     def get_meal_by_id(self, meal_id: str, user_id: Optional[str] = None) -> Optional[MealLog]:
-        """Fetch meal by id, optionally verifying ownership."""
+        """Fetch meal by id strictly scoped to user_id ownership."""
+        if not user_id:
+            return None
         if user_id == "Elena":
             user_id = ELENA_USER_ID
         placeholder = "%s" if self.use_postgres else "?"
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
-            if user_id:
-                cursor.execute(
-                    f"SELECT * FROM meal_logs WHERE id = {placeholder} AND user_id = {placeholder}",
-                    (meal_id, user_id)
-                )
-            else:
-                cursor.execute(
-                    f"SELECT * FROM meal_logs WHERE id = {placeholder}",
-                    (meal_id,)
-                )
+            cursor.execute(
+                f"SELECT * FROM meal_logs WHERE id = {placeholder} AND user_id = {placeholder}",
+                (meal_id, user_id)
+            )
             row = cursor.fetchone()
             conn.close()
             if row:
@@ -885,7 +963,7 @@ class DataStore:
             conn.commit()
             # Also ensure user's last_active_date is updated to today
             self._set_user_last_active_date(user_id, date_str)
-            logger.info("Persisted meal '%s' (%s, date: %s) for user %s", meal.title, meal.id, date_str, user_id)
+            logger.info("Persisted meal %s (date: %s) for user %s", meal.id, date_str, user_id)
         except Exception as e:
             logger.error("Error saving meal to meal_logs: %s", e)
         finally:
@@ -896,7 +974,9 @@ class DataStore:
                     pass
 
     def update_meal(self, meal_id: str, updated_data: Dict[str, Any], user_id: Optional[str] = None) -> Optional[MealLog]:
-        """Update meal verifying user ownership."""
+        """Update meal strictly verifying user_id ownership."""
+        if not user_id:
+            return None
         if user_id == "Elena":
             user_id = ELENA_USER_ID
         current_meal = self.get_meal_by_id(meal_id, user_id=user_id)
@@ -934,82 +1014,57 @@ class DataStore:
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
-            if user_id:
-                sql = f"""
-                UPDATE meal_logs
-                SET food_name = {placeholder},
-                    calories = {placeholder},
-                    protein = {placeholder},
-                    carbs = {placeholder},
-                    fats = {placeholder},
-                    meal_type = {placeholder},
-                    timestamp = {placeholder},
-                    items_json = {placeholder}
-                WHERE id = {placeholder} AND user_id = {placeholder}
-                """
-                cursor.execute(sql, (
-                    current_meal.title,
-                    safe_cal,
-                    safe_p,
-                    safe_c,
-                    safe_f,
-                    current_meal.meal_type,
-                    current_meal.timestamp,
-                    items_json,
-                    meal_id,
-                    user_id
-                ))
-            else:
-                sql = f"""
-                UPDATE meal_logs
-                SET food_name = {placeholder},
-                    calories = {placeholder},
-                    protein = {placeholder},
-                    carbs = {placeholder},
-                    fats = {placeholder},
-                    meal_type = {placeholder},
-                    timestamp = {placeholder},
-                    items_json = {placeholder}
-                WHERE id = {placeholder}
-                """
-                cursor.execute(sql, (
-                    current_meal.title,
-                    safe_cal,
-                    safe_p,
-                    safe_c,
-                    safe_f,
-                    current_meal.meal_type,
-                    current_meal.timestamp,
-                    items_json,
-                    meal_id
-                ))
+            sql = f"""
+            UPDATE meal_logs
+            SET food_name = {placeholder},
+                calories = {placeholder},
+                protein = {placeholder},
+                carbs = {placeholder},
+                fats = {placeholder},
+                meal_type = {placeholder},
+                timestamp = {placeholder},
+                items_json = {placeholder}
+            WHERE id = {placeholder} AND user_id = {placeholder}
+            """
+            cursor.execute(sql, (
+                current_meal.title,
+                safe_cal,
+                safe_p,
+                safe_c,
+                safe_f,
+                current_meal.meal_type,
+                current_meal.timestamp,
+                items_json,
+                meal_id,
+                user_id
+            ))
             conn.commit()
+            if cursor.rowcount == 0:
+                return None
             logger.info("Updated meal %s", meal_id)
             return current_meal
         except Exception as e:
             logger.error("Error updating meal %s: %s", meal_id, e)
+            return None
         finally:
             if conn:
                 try:
                     conn.close()
                 except Exception:
                     pass
-            return None
 
     def delete_meal(self, meal_id: str, user_id: Optional[str] = None) -> bool:
-        """Delete meal verifying user ownership."""
+        """Delete meal strictly verifying user_id ownership."""
+        if not user_id:
+            return False
         if user_id == "Elena":
             user_id = ELENA_USER_ID
         placeholder = "%s" if self.use_postgres else "?"
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
-            if user_id:
-                sql = f"DELETE FROM meal_logs WHERE id = {placeholder} AND user_id = {placeholder}"
-                cursor.execute(sql, (meal_id, user_id))
-            else:
-                sql = f"DELETE FROM meal_logs WHERE id = {placeholder}"
-                cursor.execute(sql, (meal_id,))
+            sql = f"DELETE FROM meal_logs WHERE id = {placeholder} AND user_id = {placeholder}"
+            cursor.execute(sql, (meal_id, user_id))
             deleted = cursor.rowcount > 0
             conn.commit()
             conn.close()
@@ -1025,6 +1080,8 @@ class DataStore:
             user_id = ELENA_USER_ID
         user = self.get_user(user_id)
         if not user:
+            if self.is_account_deleted(user_id):
+                raise PermissionError("Account has been deleted")
             user = self.get_or_create_user(user_id, f"{user_id}@macroly.app", "User")
 
         today_ist = get_ist_today_str()
@@ -1168,17 +1225,18 @@ class DataStore:
         except Exception as e:
             logger.error("Error saving daily history for %s: %s", user_id, e)
 
-    def get_user_history(self, user_id: str) -> List[Dict[str, Any]]:
+    def get_user_history(self, user_id: str, limit: int = 365) -> List[Dict[str, Any]]:
         """Fetch daily nutrition history records for user, ordered by date desc."""
         if user_id == "Elena":
             user_id = ELENA_USER_ID
+        safe_limit = max(1, min(int(limit), 1000))
         placeholder = "%s" if self.use_postgres else "?"
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
             cursor.execute(
-                f"SELECT * FROM daily_history WHERE user_id = {placeholder} ORDER BY date_str DESC",
-                (user_id,)
+                f"SELECT * FROM daily_history WHERE user_id = {placeholder} ORDER BY date_str DESC LIMIT {placeholder}",
+                (user_id, safe_limit)
             )
             rows = cursor.fetchall()
             conn.close()
@@ -1299,6 +1357,8 @@ class DataStore:
         today_ist = get_ist_today_str()
         user = self.get_user(user_id)
         if not user:
+            if self.is_account_deleted(user_id):
+                raise PermissionError("Account has been deleted")
             user = self.get_or_create_user(user_id, f"{user_id}@macroly.app", "User")
 
         placeholder = "%s" if self.use_postgres else "?"
@@ -1378,14 +1438,80 @@ class DataStore:
     def get_chat_history(self, user_id: str) -> List[ChatMessage]:
         if user_id == "Elena":
             user_id = ELENA_USER_ID
-        return self.chat_histories.get(user_id, [])
+        with self._chat_lock:
+            return list(self.chat_histories.get(user_id, []))
 
     def add_chat_message(self, user_id: str, message: ChatMessage):
         if user_id == "Elena":
             user_id = ELENA_USER_ID
-        if user_id not in self.chat_histories:
-            self.chat_histories[user_id] = []
-        self.chat_histories[user_id].append(message)
+        with self._chat_lock:
+            if user_id not in self.chat_histories:
+                if len(self.chat_histories) >= 1000:
+                    oldest_uid = next(iter(self.chat_histories))
+                    self.chat_histories.pop(oldest_uid, None)
+                self.chat_histories[user_id] = []
+            history = self.chat_histories[user_id]
+            history.append(message)
+            if len(history) > 100:
+                del history[:-100]
+
+    def export_user_data(self, user_id: str) -> Dict[str, Any]:
+        """Export all application data belonging exclusively to the specified user."""
+        if user_id == "Elena":
+            user_id = ELENA_USER_ID
+        profile = self.get_user(user_id)
+        vitals = self.get_vitals(user_id)
+        meals = self.get_all_meals(user_id)
+        history = self.get_user_history(user_id)
+        chat_history = self.get_chat_history(user_id)
+        return {
+            "exported_at": get_ist_now().isoformat(),
+            "profile": profile.model_dump() if profile else None,
+            "vitals": vitals.model_dump() if vitals else None,
+            "meals": [m.model_dump() for m in meals],
+            "daily_history": history,
+            "chat_history": [c.model_dump() for c in chat_history],
+        }
+
+    def delete_user_account(self, user_id: str) -> bool:
+        """Permanently delete all Macroly database records for the specified user."""
+        if user_id == "Elena":
+            user_id = ELENA_USER_ID
+        placeholder = "%s" if self.use_postgres else "?"
+        revoked_at = time.time()
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(f"DELETE FROM meal_logs WHERE user_id = {placeholder}", (user_id,))
+            cursor.execute(f"DELETE FROM user_vitals WHERE user_id = {placeholder}", (user_id,))
+            cursor.execute(f"DELETE FROM daily_history WHERE user_id = {placeholder}", (user_id,))
+            cursor.execute(f"DELETE FROM users WHERE id = {placeholder}", (user_id,))
+            if self.use_postgres:
+                cursor.execute("""
+                INSERT INTO deleted_accounts (user_id, revoked_before)
+                VALUES (%s, %s)
+                ON CONFLICT (user_id) DO UPDATE SET revoked_before = EXCLUDED.revoked_before
+                """, (user_id, revoked_at))
+            else:
+                cursor.execute("""
+                INSERT OR REPLACE INTO deleted_accounts (user_id, revoked_before)
+                VALUES (?, ?)
+                """, (user_id, revoked_at))
+            conn.commit()
+            with self._chat_lock:
+                self.chat_histories.pop(user_id, None)
+            logger.info("Deleted account and data for user %s", user_id)
+            return True
+        except Exception as e:
+            logger.error("Error deleting account for user %s: %s", user_id, e)
+            return False
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     # Dynamic property for backward compatibility
     @property

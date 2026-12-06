@@ -352,6 +352,440 @@ class TestMacrolyFeatures(unittest.TestCase):
         self.assertIsNotNone(saved)
         self.assertLessEqual(saved.total_calories, 2_000_000_000)
 
+    # =========================================================================
+    # 8. Security Hardening Regression Checks (SEC-02+)
+    # =========================================================================
+    def test_sec02_android_cleartext_traffic_disabled(self):
+        """SEC-02: AndroidManifest must disallow cleartext HTTP traffic."""
+        manifest_path = os.path.join(REPO_ROOT, "android", "app", "src", "main", "AndroidManifest.xml")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest_xml = fh.read()
+        self.assertIn('android:usesCleartextTraffic="false"', manifest_xml)
+        self.assertNotIn('android:usesCleartextTraffic="true"', manifest_xml)
+
+    def test_sec03_chat_rate_limit_enforced(self):
+        """SEC-03: /api/chat must enforce per-user and per-IP rate limits with HTTP 429."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        from backend.auth import get_current_user
+        from backend.models import UserProfile
+
+        test_user = UserProfile(id="rate_limit_test_user", email="rl@test.com", display_name="RateUser")
+        main_mod.app.dependency_overrides[get_current_user] = lambda: test_user
+        orig_user_limit = main_mod.CHAT_RATE_LIMIT_USER
+        orig_ip_limit = main_mod.CHAT_RATE_LIMIT_IP
+        try:
+            main_mod._chat_rate_buckets.clear()
+            main_mod.CHAT_RATE_LIMIT_USER = 2
+            main_mod.CHAT_RATE_LIMIT_IP = 5
+            client = TestClient(main_mod.app)
+
+            r1 = client.post("/api/chat", json={"message": "1 boiled egg for breakfast"})
+            r2 = client.post("/api/chat", json={"message": "1 apple for snack"})
+            r3 = client.post("/api/chat", json={"message": "1 banana for snack"})
+
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r3.status_code, 429)
+            self.assertIn("Retry-After", r3.headers)
+
+            # Verify per-IP limit across distinct users
+            main_mod._chat_rate_buckets.clear()
+            main_mod.CHAT_RATE_LIMIT_USER = 10
+            main_mod.CHAT_RATE_LIMIT_IP = 2
+            user_idx = {"n": 0}
+            main_mod.app.dependency_overrides[get_current_user] = lambda: (
+                user_idx.__setitem__("n", user_idx["n"] + 1)
+                or UserProfile(id=f"rl_user_{user_idx['n']}", email="rl@test.com", display_name="RL")
+            )
+            self.assertEqual(client.post("/api/chat", json={"message": "hello"}).status_code, 200)
+            self.assertEqual(client.post("/api/chat", json={"message": "hello"}).status_code, 200)
+            self.assertEqual(client.post("/api/chat", json={"message": "hello"}).status_code, 429)
+        finally:
+            main_mod.CHAT_RATE_LIMIT_USER = orig_user_limit
+            main_mod.CHAT_RATE_LIMIT_IP = orig_ip_limit
+            main_mod._chat_rate_buckets.clear()
+            main_mod.app.dependency_overrides.clear()
+
+    def test_sec04_cors_blocks_arbitrary_onrender_origins(self):
+        """SEC-04: CORS must allow exact Render/Capacitor origins and reject arbitrary *.onrender.com subdomains."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        client = TestClient(main_mod.app)
+
+        allowed_resp = client.get("/api/health", headers={"Origin": "https://macroly-v1-1.onrender.com"})
+        self.assertEqual(allowed_resp.headers.get("access-control-allow-origin"), "https://macroly-v1-1.onrender.com")
+
+        cap_resp = client.get("/api/health", headers={"Origin": "capacitor://localhost"})
+        self.assertEqual(cap_resp.headers.get("access-control-allow-origin"), "capacitor://localhost")
+
+        evil_resp = client.get("/api/health", headers={"Origin": "https://attacker.onrender.com"})
+        self.assertIsNone(evil_resp.headers.get("access-control-allow-origin"))
+
+    def test_sec05_health_check_no_db_disclosure(self):
+        """SEC-05: /api/health must not disclose database engine, host, or port."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        client = TestClient(main_mod.app)
+        resp = client.get("/api/health")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body.get("status"), "healthy")
+        self.assertNotIn("database", body)
+        self.assertNotIn("target", body)
+
+    def test_sec06_security_headers_present(self):
+        """SEC-06: Responses must include HSTS, X-Frame-Options, X-Content-Type-Options, and CSP."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        client = TestClient(main_mod.app)
+        for path in ("/api/health", "/"):
+            resp = client.get(path)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
+            self.assertIn("max-age=31536000", resp.headers.get("strict-transport-security", ""))
+            csp = resp.headers.get("content-security-policy", "")
+            self.assertIn("frame-ancestors 'none'", csp)
+            self.assertIn("object-src 'none'", csp)
+
+    def test_sec07_docs_disabled_in_production(self):
+        """SEC-07: /docs, /redoc, and /openapi.json must return 404 in production mode."""
+        import importlib
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        orig_env = os.environ.get("ENVIRONMENT")
+        try:
+            os.environ["ENVIRONMENT"] = "production"
+            importlib.reload(main_mod)
+            prod_client = TestClient(main_mod.app)
+            self.assertEqual(prod_client.get("/docs").status_code, 404)
+            self.assertEqual(prod_client.get("/redoc").status_code, 404)
+            self.assertEqual(prod_client.get("/openapi.json").status_code, 404)
+        finally:
+            if orig_env is None:
+                os.environ.pop("ENVIRONMENT", None)
+            else:
+                os.environ["ENVIRONMENT"] = orig_env
+            importlib.reload(main_mod)
+
+    def test_sec08_android_backup_disabled(self):
+        """SEC-08: AndroidManifest must disable ADB app backup."""
+        manifest_path = os.path.join(REPO_ROOT, "android", "app", "src", "main", "AndroidManifest.xml")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest_xml = fh.read()
+        self.assertIn('android:allowBackup="false"', manifest_xml)
+        self.assertNotIn('android:allowBackup="true"', manifest_xml)
+
+    def test_sec09_requirements_pinned(self):
+        """SEC-09: All dependencies in requirements.txt must use exact == version pinning."""
+        req_path = os.path.join(REPO_ROOT, "requirements.txt")
+        with open(req_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip() and not ln.strip().startswith("#")]
+        self.assertGreater(len(lines), 0)
+        for line in lines:
+            self.assertIn("==", line, f"Dependency '{line}' is not exact-pinned with ==")
+            self.assertNotIn(">=", line)
+            self.assertNotIn("~=", line)
+
+    def test_sec10_landing_cdn_sri_hashes(self):
+        """SEC-10: External CDN scripts on landing page must include SRI integrity and crossorigin attributes."""
+        landing_path = os.path.join(REPO_ROOT, "macroly-landing", "index.html")
+        with open(landing_path, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        self.assertIn("sha384-g4NTh/Iv5PPU4xPyhEWqPcwtNXOvdaDI8LLnyYfyNZOjKJeYQyjzQ9X5275eBjpt", html_src)
+        self.assertIn("sha384-Z3REaz79l2IaAZqJsSABtTbhjgOUYyV3p90XNnAPCSHg3EMTz1fouunq9WZRtj3d", html_src)
+        self.assertIn('crossorigin="anonymous"', html_src)
+
+    def test_sec11_groq_payload_nan_inf_negative_clamping(self):
+        """SEC-11: Groq parser output must safely reject/clamp NaN, Inf, negative, and oversized values."""
+        import math
+        payload = {
+            "meal_type": "DROP TABLE users",
+            "items": [
+                {"name": "boiled egg", "quantity": float("nan"), "unit": "egg"},
+                {"name": "apple", "quantity": "Infinity", "unit": "apple"},
+                {"name": "banana", "quantity": -10, "unit": "banana"},
+                {"name": "toast", "quantity": 999999, "unit": "slice"},
+                "not_a_dict_entry",
+            ],
+        }
+        res = self.ai._validate_and_resolve_groq_payload(payload, "had breakfast")
+        self.assertIsNotNone(res)
+        self.assertIn(res["meal_type"], VALID_MEAL_TYPES)
+        self.assertEqual(len(res["items"]), 4)
+        for item in res["items"]:
+            self.assertTrue(math.isfinite(item.quantity))
+            self.assertGreater(item.quantity, 0.0)
+            self.assertLessEqual(item.quantity, 1000.0)
+            self.assertGreaterEqual(item.calories, 0)
+            self.assertLessEqual(item.calories, 20000)
+            self.assertGreaterEqual(item.protein, 0.0)
+            self.assertGreaterEqual(item.carbs, 0.0)
+            self.assertGreaterEqual(item.fats, 0.0)
+
+    def test_sec12_privacy_export_delete_and_policy(self):
+        """SEC-12: Users can export/delete strictly their own data and view a Privacy Policy."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        from backend.auth import get_current_user, _TOKEN_CACHE
+
+        self.store.add_meal(
+            MealLog(
+                id="meal_export_a",
+                title="Alpha Oats",
+                meal_type="Breakfast",
+                timestamp="8:00 AM",
+                total_calories=300,
+                items=[],
+            ),
+            user_id=self.user_a,
+        )
+        self.store.add_meal(
+            MealLog(
+                id="meal_export_b",
+                title="Beta Steak",
+                meal_type="Dinner",
+                timestamp="8:00 PM",
+                total_calories=650,
+                items=[],
+            ),
+            user_id=self.user_b,
+        )
+
+        client = TestClient(main_mod.app)
+        self.assertEqual(client.get("/api/user/export").status_code, 401)
+        self.assertEqual(client.delete("/api/user/account").status_code, 401)
+
+        privacy_resp = client.get("/privacy")
+        self.assertEqual(privacy_resp.status_code, 200)
+        self.assertIn("Privacy Policy", privacy_resp.text)
+
+        orig_store = main_mod.data_store
+        user_a_prof = self.store.get_user(self.user_a)
+        _TOKEN_CACHE["sec12_tok_a"] = (user_a_prof, 9999999999.0)
+        try:
+            main_mod.data_store = self.store
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_a_prof
+
+            exp_resp = client.get("/api/user/export")
+            self.assertEqual(exp_resp.status_code, 200)
+            exp_data = exp_resp.json()
+            self.assertEqual(exp_data["profile"]["id"], self.user_a)
+            meal_ids = [m["id"] for m in exp_data["meals"]]
+            self.assertIn("meal_export_a", meal_ids)
+            self.assertNotIn("meal_export_b", meal_ids)
+
+            del_resp = client.delete("/api/user/account")
+            self.assertEqual(del_resp.status_code, 200)
+            self.assertEqual(del_resp.json()["status"], "deleted")
+            self.assertNotIn("sec12_tok_a", _TOKEN_CACHE)
+            self.assertIsNone(self.store.get_user(self.user_a))
+            self.assertEqual(len(self.store.get_all_meals(self.user_a)), 0)
+
+            # User B must remain completely untouched
+            self.assertIsNotNone(self.store.get_user(self.user_b))
+            self.assertEqual(len(self.store.get_all_meals(self.user_b)), 1)
+        finally:
+            main_mod.data_store = orig_store
+            main_mod.app.dependency_overrides.clear()
+            _TOKEN_CACHE.pop("sec12_tok_a", None)
+
+        landing_privacy = os.path.join(REPO_ROOT, "macroly-landing", "privacy.html")
+        self.assertTrue(os.path.exists(landing_privacy))
+
+    def test_aud010_android_deeplink_and_pkce_hardening(self):
+        """AUD-010: Deep-link intent filter must specify host and app.js must validate callbacks and enforce PKCE."""
+        manifest_path = os.path.join(REPO_ROOT, "android", "app", "src", "main", "AndroidManifest.xml")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest_xml = fh.read()
+        self.assertIn('android:scheme="com.macroly.app"', manifest_xml)
+        self.assertIn('android:host="auth-callback"', manifest_xml)
+
+        app_js_path = os.path.join(REPO_ROOT, "frontend", "js", "app.js")
+        with open(app_js_path, "r", encoding="utf-8") as fh:
+            app_js = fh.read()
+        self.assertIn('flowType: "pkce"', app_js)
+        self.assertIn("isValidAuthCallbackUrl", app_js)
+        self.assertNotIn('console.warn("setSession error:", err);', app_js)
+
+    def test_aud002_elena_email_prefix_no_takeover(self):
+        """AUD-002: Registering with an elena* email must not hijack ELENA_USER_ID."""
+        from backend.database import ELENA_USER_ID
+        self.store.get_or_create_user(ELENA_USER_ID, "elena@macroly.test", "Elena")
+        other = self.store.get_or_create_user("attacker-uuid-123", "elena.attacker@gmail.com", "Attacker")
+        self.assertEqual(other.id, "attacker-uuid-123")
+        self.assertNotEqual(other.id, ELENA_USER_ID)
+
+    def test_aud003_food_cache_poisoning_blocked(self):
+        """AUD-003: Zero-qty rule parse and heuristic fallback must not poison shared food_cache."""
+        from unittest.mock import patch
+        from backend import smart_cache as sc_mod
+        from backend.nutrition_service import nutrition_service
+
+        with patch.object(self.ai, "_parse_with_groq", return_value=None), patch.object(
+            nutrition_service, "_fetch_calorieninjas", return_value=None
+        ):
+            item = self.ai._parse_single_item("0 unlisted_audit_drink")
+        self.assertIsNotNone(item)
+        self.assertGreater(item.quantity, 0.0)
+        # Heuristic fallback must not be saved to food_cache
+        self.assertIsNone(sc_mod.smart_cache.lookup("unlisted_audit_drink"))
+
+    def test_aud004_client_ip_extraction_and_endpoint_limits(self):
+        """AUD-004: _extract_client_ip must skip trusted proxy hop instead of returning proxy IP."""
+        from types import SimpleNamespace
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        from backend.auth import get_current_user
+
+        req_two_hops = SimpleNamespace(headers={"x-forwarded-for": "203.0.113.5, 10.0.0.1"}, client=SimpleNamespace(host="127.0.0.1"))
+        self.assertEqual(main_mod._extract_client_ip(req_two_hops), "203.0.113.5")
+
+        req_spoofed = SimpleNamespace(headers={"x-forwarded-for": "1.1.1.1, 203.0.113.5, 10.0.0.1"}, client=SimpleNamespace(host="127.0.0.1"))
+        self.assertEqual(main_mod._extract_client_ip(req_spoofed), "203.0.113.5")
+
+        client = TestClient(main_mod.app)
+        user_prof = self.store.get_user(self.user_a)
+        orig_store = main_mod.data_store
+        orig_mut_limit = main_mod.MUTATION_RATE_LIMIT_USER
+        try:
+            main_mod.data_store = self.store
+            main_mod._chat_rate_buckets.clear()
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_prof
+            for _ in range(10):
+                self.assertEqual(client.get("/api/user/export").status_code, 200)
+            self.assertEqual(client.get("/api/user/export").status_code, 429)
+        finally:
+            main_mod.MUTATION_RATE_LIMIT_USER = orig_mut_limit
+            main_mod._chat_rate_buckets.clear()
+            main_mod.data_store = orig_store
+            main_mod.app.dependency_overrides.clear()
+
+    def test_aud005_supabase_cdn_pinned_with_sri_and_strict_csp(self):
+        """AUD-005: App index.html must pin exact Supabase JS version with SRI and CSP must omit unsafe-inline in script-src."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+
+        index_path = os.path.join(REPO_ROOT, "frontend", "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        self.assertIn("@supabase/supabase-js@2.120.0/dist/umd/supabase.min.js", html_src)
+        self.assertIn("integrity=\"sha384-", html_src)
+        self.assertNotIn("HealthKit", html_src)
+
+        csp = TestClient(main_mod.app).get("/").headers.get("content-security-policy", "")
+        script_src = [d.strip() for d in csp.split(";") if d.strip().startswith("script-src")][0]
+        self.assertNotIn("'unsafe-inline'", script_src)
+
+    def test_aud006_workout_clamped(self):
+        """AUD-006: Rule-based workout logging must clamp huge durations and calories."""
+        res = self.ai._handle_workout("ran for 999999999999 mins")
+        self.assertLessEqual(res["duration_mins"], 1440)
+        self.assertLessEqual(res["calories_burned"], 20000)
+
+    def test_aud007_override_meal_returns_200_and_validates(self):
+        """AUD-007/012: POST /api/meal/override must return 200 after update and reject invalid meal_type."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        from backend.auth import get_current_user
+
+        self.store.add_meal(
+            MealLog(id="meal_ov_1", title="Plain Egg", meal_type="Breakfast", timestamp="8:00 AM", total_calories=72, items=[]),
+            user_id=self.user_a,
+        )
+        orig_store = main_mod.data_store
+        user_a_prof = self.store.get_user(self.user_a)
+        user_b_prof = self.store.get_user(self.user_b)
+        client = TestClient(main_mod.app)
+        try:
+            main_mod.data_store = self.store
+            main_mod._chat_rate_buckets.clear()
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_a_prof
+
+            ok_resp = client.post("/api/meal/override", json={"meal_id": "meal_ov_1", "total_calories": 150, "meal_type": "Lunch"})
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertEqual(ok_resp.json()["meal"]["total_calories"], 150)
+
+            bad_type = client.post("/api/meal/override", json={"meal_id": "meal_ov_1", "meal_type": "DROP TABLE"})
+            self.assertEqual(bad_type.status_code, 422)
+
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_b_prof
+            idor_resp = client.post("/api/meal/override", json={"meal_id": "meal_ov_1", "total_calories": 1})
+            self.assertEqual(idor_resp.status_code, 404)
+        finally:
+            main_mod._chat_rate_buckets.clear()
+            main_mod.data_store = orig_store
+            main_mod.app.dependency_overrides.clear()
+
+    def test_aud008_account_deletion_blocks_resurrection(self):
+        """AUD-008: Deleted user cannot silently resurrect profile via /api/dashboard or stale token."""
+        from fastapi.testclient import TestClient
+        import backend.main as main_mod
+        import backend.database as db_mod
+        from backend.auth import get_current_user, verify_supabase_token, _TOKEN_CACHE
+
+        orig_main_store = main_mod.data_store
+        orig_db_store = db_mod.data_store
+        user_b_prof = self.store.get_user(self.user_b)
+        client = TestClient(main_mod.app)
+        try:
+            main_mod.data_store = self.store
+            db_mod.data_store = self.store
+            main_mod._chat_rate_buckets.clear()
+            _TOKEN_CACHE["stale_tok_b"] = (user_b_prof, 9999999999.0)
+            main_mod.app.dependency_overrides[get_current_user] = lambda: user_b_prof
+
+            self.assertEqual(client.delete("/api/user/account").status_code, 200)
+            self.assertEqual(client.get("/api/dashboard").status_code, 401)
+            self.assertTrue(self.store.is_token_revoked(self.user_b, 1700000000))
+            _TOKEN_CACHE["stale_tok_b"] = (user_b_prof, 9999999999.0)
+            with self.assertRaises(Exception):
+                verify_supabase_token("stale_tok_b")
+        finally:
+            _TOKEN_CACHE.pop("stale_tok_b", None)
+            main_mod._chat_rate_buckets.clear()
+            main_mod.data_store = orig_main_store
+            db_mod.data_store = orig_db_store
+            main_mod.app.dependency_overrides.clear()
+
+    def test_aud009_avatar_url_scheme_and_base64_validation(self):
+        """AUD-009: UpdateAvatarRequest rejects javascript:/svg and allows valid https:// or raster data URIs >1024."""
+        from pydantic import ValidationError
+        from backend.models import UpdateAvatarRequest
+
+        with self.assertRaises(ValidationError):
+            UpdateAvatarRequest(avatar_url="javascript:alert(1)")
+        with self.assertRaises(ValidationError):
+            UpdateAvatarRequest(avatar_url="data:image/svg+xml;base64,PHN2Zz4=")
+        with self.assertRaises(ValidationError):
+            UpdateAvatarRequest(avatar_url="http://insecure.example/a.png")
+
+        b64_ok = UpdateAvatarRequest(avatar_url="data:image/png;base64," + ("A" * 2048))
+        self.assertTrue(b64_ok.avatar_url.startswith("data:image/png;base64,"))
+        https_ok = UpdateAvatarRequest(avatar_url="https://example.com/avatar.jpg")
+        self.assertEqual(https_ok.avatar_url, "https://example.com/avatar.jpg")
+
+    def test_aud015_seed_elena_sqlite_row_safe(self):
+        """AUD-015: _seed_elena works with sqlite3.Row cursor when ENABLE_DEMO_AUTH=true."""
+        orig_demo = os.environ.get("ENABLE_DEMO_AUTH")
+        try:
+            os.environ["ENABLE_DEMO_AUTH"] = "true"
+            conn = self.store.get_connection()
+            self.store._seed_elena(conn.cursor(), is_pg=False)
+            conn.commit()
+            conn.close()
+            self.assertIsNotNone(self.store.get_user("86759b8f-d1fd-4f9a-9e3d-a93bf143c10b"))
+        finally:
+            if orig_demo is None:
+                os.environ.pop("ENABLE_DEMO_AUTH", None)
+            else:
+                os.environ["ENABLE_DEMO_AUTH"] = orig_demo
+
 if __name__ == "__main__":
     unittest.main()
 

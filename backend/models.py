@@ -1,5 +1,39 @@
+import re
+from urllib.parse import urlparse
 from typing import List, Optional, Dict, Any, Union
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+ALLOWED_AVATAR_PATH_PREFIXES = ("/static/", "assets/")
+_DATA_IMAGE_RE = re.compile(
+    r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$",
+    re.IGNORECASE,
+)
+_VALID_OVERRIDE_MEAL_TYPES = {"Breakfast", "Lunch", "Snacks", "Cheat Meal", "Dinner"}
+
+
+def _validate_avatar_url(value: Optional[str]) -> Optional[str]:
+    """Validate avatar URLs to permit https://, safe static paths, or raster base64 data URIs."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Avatar URL cannot be empty")
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Avatar URL contains invalid control or whitespace characters")
+    if cleaned.startswith("data:"):
+        if len(cleaned) > 7_000_000:
+            raise ValueError("Avatar image exceeds maximum allowed size")
+        if not _DATA_IMAGE_RE.match(cleaned):
+            raise ValueError("Only base64-encoded PNG, JPEG, WEBP, or GIF data URIs are allowed")
+        return cleaned
+    if len(cleaned) > 1024:
+        raise ValueError("Avatar URL must be at most 1024 characters")
+    if cleaned.startswith(ALLOWED_AVATAR_PATH_PREFIXES) and ".." not in cleaned:
+        return cleaned
+    parsed = urlparse(cleaned)
+    if parsed.scheme == "https" and parsed.netloc:
+        return cleaned
+    raise ValueError("Avatar URL must use https://, an allowed static path, or a raster image data URI")
 
 class FoodItem(BaseModel):
     name: str
@@ -86,14 +120,27 @@ class ChatRequest(BaseModel):
     selected_meal_type: Optional[str] = Field(default=None, max_length=64)
 
 class ManualOverrideRequest(BaseModel):
-    meal_id: str
-    title: Optional[str] = None
-    meal_type: Optional[str] = None
-    items: Optional[List[FoodItem]] = None
-    total_calories: Optional[int] = None
-    protein: Optional[float] = None
-    carbs: Optional[float] = None
-    fats: Optional[float] = None
+    meal_id: str = Field(..., min_length=1, max_length=128)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    meal_type: Optional[str] = Field(default=None, max_length=64)
+    items: Optional[List[FoodItem]] = Field(default=None, max_length=50)
+    total_calories: Optional[int] = Field(default=None, ge=0, le=50000)
+    protein: Optional[float] = Field(default=None, ge=0.0, le=5000.0, allow_inf_nan=False)
+    carbs: Optional[float] = Field(default=None, ge=0.0, le=5000.0, allow_inf_nan=False)
+    fats: Optional[float] = Field(default=None, ge=0.0, le=5000.0, allow_inf_nan=False)
+
+    @field_validator("meal_type")
+    @classmethod
+    def _validate_meal_type(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if cleaned.lower() == "snack":
+            return "Snacks"
+        lookup = {mt.lower(): mt for mt in _VALID_OVERRIDE_MEAL_TYPES}
+        if cleaned.lower() not in lookup:
+            raise ValueError(f"Invalid meal_type. Expected one of: {', '.join(sorted(_VALID_OVERRIDE_MEAL_TYPES))}")
+        return lookup[cleaned.lower()]
 
 class UserProfile(BaseModel):
     id: str
@@ -112,10 +159,22 @@ class UpdateGoalsRequest(BaseModel):
     carb_goal: float = Field(default=220.0, ge=0.0, le=1000.0)
     fat_goal: float = Field(default=65.0, ge=0.0, le=1000.0)
     display_name: Optional[str] = Field(default=None, max_length=100)
-    avatar_url: Optional[str] = Field(default=None, max_length=1024)
+    avatar_url: Optional[str] = Field(default=None, max_length=7_000_000)
+
+    @field_validator("avatar_url")
+    @classmethod
+    def _validate_goals_avatar(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_avatar_url(v)
 
 class UpdateAvatarRequest(BaseModel):
-    avatar_url: str = Field(..., min_length=1, max_length=1024)
+    avatar_url: str = Field(..., min_length=1, max_length=7_000_000)
+
+    @field_validator("avatar_url")
+    @classmethod
+    def _validate_avatar(cls, v: str) -> str:
+        validated = _validate_avatar_url(v)
+        assert validated is not None
+        return validated
 
 class DailyHistoryItem(BaseModel):
     id: str

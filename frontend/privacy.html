@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Macroly — Privacy Policy</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8faf9;
+      color: #0b2b1e;
+      margin: 0;
+      padding: 32px 16px;
+      line-height: 1.6;
+    }
+    main {
+      max-width: 720px;
+      margin: 0 auto;
+      background: #ffffff;
+      border: 1px solid #dce6e0;
+      border-radius: 16px;
+      padding: 32px;
+    }
+    h1, h2 { color: #0b2b1e; }
+    a { color: #059669; }
+    .meta { color: #4b5563; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Macroly Privacy Policy</h1>
+    <p class="meta">Last updated: December 2026</p>
+
+    <h2>1. Data We Collect</h2>
+    <p>When you sign in and use Macroly, we store only the information needed to provide nutrition tracking:</p>
+    <ul>
+      <li><strong>Account Information:</strong> Email address, display name, and optional profile avatar URL/image.</li>
+      <li><strong>Body Vitals &amp; Goals:</strong> Height, current weight, target weight, and daily calorie/macronutrient targets.</li>
+      <li><strong>Nutrition &amp; Activity Logs:</strong> Meals, logged food items, hydration, workout calories/minutes, and archived daily nutrition summaries.</li>
+    </ul>
+
+    <h2>2. Where Your Data Is Stored &amp; Processed</h2>
+    <ul>
+      <li><strong>Supabase (PostgreSQL &amp; Auth):</strong> Stores your authentication identity, profile, vitals, meals, and daily history scoped strictly to your account ID.</li>
+      <li><strong>Render:</strong> Hosts the Macroly API server over HTTPS.</li>
+      <li><strong>Groq &amp; CalorieNinjas:</strong> Food descriptions you enter may be sent to these nutrition parsing services solely to extract food items and calculate calories/macros. Your account email and profile vitals are never shared with them.</li>
+    </ul>
+
+    <h2>3. Who Can Access Your Data</h2>
+    <p>Every API request requires a valid account session token, and database queries are strictly isolated to your user ID. Other users cannot view, edit, or delete your records.</p>
+
+    <h2>4. Your Controls (Export &amp; Deletion)</h2>
+    <ul>
+      <li><strong>Export Your Data:</strong> Use <em>Export Nutrition History</em> in Profile Settings (or <code>GET /api/user/export</code>) to download a JSON copy of your profile, vitals, meals, and history.</li>
+      <li><strong>Delete Your Data:</strong> Use <em>Delete Account &amp; Data</em> in Profile Settings (or <code>DELETE /api/user/account</code>) to permanently delete your profile, vitals, meal logs, and daily history from Macroly.</li>
+    </ul>
+
+    <h2>5. Contact</h2>
+    <p>Questions or privacy requests: <a href="mailto:support@macroly.app">support@macroly.app</a></p>
+    <p><a href="/">Back to Macroly</a></p>
+  </main>
+</body>
+</html>

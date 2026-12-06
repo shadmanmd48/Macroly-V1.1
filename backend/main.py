@@ -1,16 +1,19 @@
 import os
+import time
 import logging
-from typing import Dict, Any, List
+import threading
+from collections import deque
+from typing import Dict, Any, List, Deque
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
 # Ensure environment variables are loaded
 load_dotenv(override=False)
 
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from datetime import datetime
 from backend.models import (
     ChatRequest, ChatMessage, DashboardSummary, ManualOverrideRequest,
@@ -18,7 +21,13 @@ from backend.models import (
     UpdateVitalsRequest, DayTransitionStatus
 )
 from backend.database import data_store
-from backend.auth import get_current_user, SUPABASE_URL, SUPABASE_ANON_KEY
+from backend.auth import (
+    get_current_user,
+    evict_user_tokens,
+    delete_supabase_auth_user,
+    SUPABASE_URL,
+    SUPABASE_ANON_KEY,
+)
 from backend.ai_interpreter import ai_interpreter
 from backend.smart_cache import get_database_info
 
@@ -44,30 +53,173 @@ async def lifespan(app: FastAPI):
         logger.warning("=" * 65)
     yield
 
-app = FastAPI(title="Macroly AI Nutrition Tracker API", version="3.0.0", lifespan=lifespan)
+IS_PRODUCTION = (
+    os.getenv("ENVIRONMENT", "").lower() == "production"
+    or os.getenv("RENDER", "").lower() == "true"
+)
+
+app = FastAPI(
+    title="Macroly AI Nutrition Tracker API",
+    version="3.0.0",
+    lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+)
+
+_PROD_ORIGINS = [
+    "http://localhost",
+    "https://localhost",
+    "capacitor://localhost",
+    "https://macroly-v1-1.onrender.com",
+]
+_DEV_ORIGINS = _PROD_ORIGINS + [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://localhost:8000",
+    "http://127.0.0.1",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:8000",
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost",
-        "https://localhost",
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://localhost:8000",
-        "http://127.0.0.1",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:8000",
-        "capacitor://localhost",
-        "https://macroly-v1-1.onrender.com"
-    ],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^capacitor://localhost$|^https://.*\.onrender\.com$",
+    allow_origins=_PROD_ORIGINS if IS_PRODUCTION else _DEV_ORIGINS,
+    allow_origin_regex=(
+        r"^https?://localhost$|^capacitor://localhost$|^https://macroly-v1-1\.onrender\.com$"
+        if IS_PRODUCTION
+        else r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^capacitor://localhost$|^https://macroly-v1-1\.onrender\.com$"
+    ),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
+_CONNECT_SRC_HOSTS = (
+    "'self' https://*.supabase.co wss://*.supabase.co https://macroly-v1-1.onrender.com"
+    if IS_PRODUCTION
+    else "'self' https://*.supabase.co wss://*.supabase.co https://macroly-v1-1.onrender.com http://localhost:* http://127.0.0.1:*"
+)
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; "
+    "font-src 'self' https://fonts.gstatic.com data:; "
+    "img-src 'self' data: blob: https:; "
+    f"connect-src {_CONNECT_SRC_HOSTS}; "
+    "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+)
+
+
+@app.exception_handler(PermissionError)
+async def permission_error_handler(request: Request, exc: PermissionError):
+    """Map deleted/revoked account operations cleanly to HTTP 401."""
+    return JSONResponse(status_code=401, content={"detail": str(exc) or "Unauthorized"})
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Attach defensive browser security headers to every HTTP response."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(self), geolocation=()")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+    return response
+
 FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
+
+# Per-user and per-IP sliding-window rate limiter
+CHAT_RATE_LIMIT_USER = int(os.getenv("CHAT_RATE_LIMIT_USER", "20"))
+CHAT_RATE_LIMIT_IP = int(os.getenv("CHAT_RATE_LIMIT_IP", "40"))
+CHAT_RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("CHAT_RATE_LIMIT_WINDOW_SECONDS", "60"))
+MUTATION_RATE_LIMIT_USER = int(os.getenv("MUTATION_RATE_LIMIT_USER", "30"))
+MUTATION_RATE_LIMIT_IP = int(os.getenv("MUTATION_RATE_LIMIT_IP", "60"))
+TRUSTED_PROXY_COUNT = max(0, int(os.getenv("TRUSTED_PROXY_COUNT", "1")))
+MAX_RATE_LIMIT_KEYS = 5000
+_chat_rate_buckets: Dict[str, Deque[float]] = {}
+_chat_rate_lock = threading.Lock()
+
+
+def _extract_client_ip(request: Request) -> str:
+    """Resolve client IP from X-Forwarded-For by skipping TRUSTED_PROXY_COUNT trailing proxy hops."""
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        if hops:
+            client_idx = max(0, len(hops) - TRUSTED_PROXY_COUNT - 1)
+            return hops[client_idx]
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+def _consume_rate_slot(key: str, limit: int, window: int, now: float) -> int:
+    """Record a request timestamp for key or return seconds until retry if over limit."""
+    bucket = _chat_rate_buckets.setdefault(key, deque())
+    cutoff = now - window
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        return max(1, int(window - (now - bucket[0])) + 1)
+    bucket.append(now)
+    return 0
+
+
+def _prune_rate_buckets(now: float, window: int) -> None:
+    """Bound in-memory rate limit dictionary size to prevent memory exhaustion."""
+    if len(_chat_rate_buckets) < MAX_RATE_LIMIT_KEYS:
+        return
+    cutoff = now - window
+    stale = [k for k, dq in _chat_rate_buckets.items() if not dq or dq[-1] <= cutoff]
+    for k in stale:
+        _chat_rate_buckets.pop(k, None)
+    if len(_chat_rate_buckets) >= MAX_RATE_LIMIT_KEYS:
+        for k in list(_chat_rate_buckets.keys())[: len(_chat_rate_buckets) - MAX_RATE_LIMIT_KEYS + 100]:
+            _chat_rate_buckets.pop(k, None)
+
+
+def _enforce_rate_limit(
+    request: Request,
+    user_id: str,
+    scope: str,
+    user_limit: int,
+    ip_limit: int,
+    window: int = CHAT_RATE_LIMIT_WINDOW_SECONDS,
+) -> None:
+    """Enforce scoped per-user and per-IP sliding-window rate limits."""
+    now = time.monotonic()
+    client_ip = _extract_client_ip(request)
+    with _chat_rate_lock:
+        _prune_rate_buckets(now, window)
+        user_retry = _consume_rate_slot(f"{scope}:user:{user_id}", user_limit, window, now)
+        if user_retry:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests. Please wait a moment before trying again.",
+                headers={"Retry-After": str(user_retry)},
+            )
+        ip_retry = _consume_rate_slot(f"{scope}:ip:{client_ip}", ip_limit, window, now)
+        if ip_retry:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests from this network. Please slow down.",
+                headers={"Retry-After": str(ip_retry)},
+            )
+
+
+def _enforce_chat_rate_limit(request: Request, user_id: str) -> None:
+    """Enforce per-user and per-IP sliding-window limits on /api/chat."""
+    _enforce_rate_limit(
+        request,
+        user_id,
+        scope="chat",
+        user_limit=CHAT_RATE_LIMIT_USER,
+        ip_limit=CHAT_RATE_LIMIT_IP,
+        window=CHAT_RATE_LIMIT_WINDOW_SECONDS,
+    )
 
 @app.get("/api/config")
 def get_public_config() -> Dict[str, str]:
@@ -79,10 +231,9 @@ def get_public_config() -> Dict[str, str]:
 
 @app.get("/api/health")
 def health_check() -> Dict[str, Any]:
-    db_info = get_database_info()
+    """Minimal liveness probe without exposing database host, port, or engine details."""
     return {
         "status": "healthy",
-        "database": db_info,
         "timestamp": datetime.now().isoformat()
     }
 
@@ -92,8 +243,9 @@ def get_profile(user: UserProfile = Depends(get_current_user)) -> UserProfile:
     return user
 
 @app.post("/api/user/avatar")
-def update_avatar(req: UpdateAvatarRequest, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+def update_avatar(req: UpdateAvatarRequest, request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
     """Update authenticated user's profile picture."""
+    _enforce_rate_limit(request, user.id, "mutation", MUTATION_RATE_LIMIT_USER, MUTATION_RATE_LIMIT_IP)
     if not req.avatar_url or not req.avatar_url.strip():
         raise HTTPException(status_code=400, detail="Avatar URL cannot be empty")
     updated = data_store.update_user_avatar(user.id, req.avatar_url.strip())
@@ -164,8 +316,9 @@ def get_history_endpoint(user: UserProfile = Depends(get_current_user)) -> List[
     return data_store.get_user_history(user.id)
 
 @app.post("/api/chat", response_model=ChatMessage)
-def chat_endpoint(req: ChatRequest, user: UserProfile = Depends(get_current_user)):
+def chat_endpoint(req: ChatRequest, request: Request, user: UserProfile = Depends(get_current_user)):
     """Process nutrition chat message strictly scoped to the authenticated user."""
+    _enforce_chat_rate_limit(request, user.id)
     user_text = req.message.strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Message cannot be empty")
@@ -262,8 +415,9 @@ def get_chat_history(user: UserProfile = Depends(get_current_user)) -> List[Chat
     return data_store.get_chat_history(user.id)
 
 @app.post("/api/meal/override")
-def override_meal(req: ManualOverrideRequest, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+def override_meal(req: ManualOverrideRequest, request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
     """Manually update meal portions verifying ownership."""
+    _enforce_rate_limit(request, user.id, "mutation", MUTATION_RATE_LIMIT_USER, MUTATION_RATE_LIMIT_IP)
     updated = data_store.update_meal(req.meal_id, req.model_dump(exclude_unset=True), user_id=user.id)
     if not updated:
         raise HTTPException(status_code=404, detail="Meal not found or unauthorized")
@@ -278,10 +432,35 @@ def delete_meal(meal_id: str, user: UserProfile = Depends(get_current_user)) -> 
     return {"status": "success", "dashboard": data_store.get_dashboard(user.id)}
 
 @app.post("/api/reset")
-def reset_store(user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+def reset_store(request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
     """Reset data for the authenticated user only."""
+    _enforce_rate_limit(request, user.id, "mutation", MUTATION_RATE_LIMIT_USER, MUTATION_RATE_LIMIT_IP)
     data_store.reset_to_default(user.id)
     return {"status": "success", "dashboard": data_store.get_dashboard(user.id)}
+
+
+@app.get("/api/user/export")
+def export_user_data_endpoint(request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+    """Export all personal profile, vitals, meal logs, history, and chat data for the caller."""
+    _enforce_rate_limit(request, user.id, "export", 10, 20)
+    return data_store.export_user_data(user.id)
+
+
+@app.delete("/api/user/account")
+def delete_user_account_endpoint(request: Request, user: UserProfile = Depends(get_current_user)) -> Dict[str, Any]:
+    """Permanently delete the authenticated user's profile and all nutrition records."""
+    _enforce_rate_limit(request, user.id, "account_delete", 5, 10)
+    deleted = data_store.delete_user_account(user.id)
+    if not deleted:
+        raise HTTPException(status_code=500, detail="Failed to delete account data")
+    with ai_interpreter._pending_lock:
+        ai_interpreter.pending_food_logs.pop(user.id, None)
+    delete_supabase_auth_user(user.id)
+    evict_user_tokens(user.id)
+    return {
+        "status": "deleted",
+        "message": "Your Macroly profile and nutrition data have been permanently deleted."
+    }
 
 # Mount frontend files
 if os.path.exists(FRONTEND_DIR):
@@ -304,6 +483,11 @@ if os.path.exists(FRONTEND_DIR):
         """Serve the frontend single-page application index."""
         return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
 
+    @app.get("/privacy")
+    def serve_privacy() -> FileResponse:
+        """Serve the Macroly Privacy Policy page."""
+        return FileResponse(os.path.join(FRONTEND_DIR, "privacy.html"))
+
 # Mount landing page files
 LANDING_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "macroly-landing"))
 if os.path.exists(LANDING_DIR):
@@ -311,8 +495,8 @@ if os.path.exists(LANDING_DIR):
     app.mount("/landing-static", StaticFiles(directory=LANDING_DIR, html=True), name="landing-static")
 
     @app.get("/landing")
-    def serve_landing() -> FileResponse:
-        """Serve the Macroly premium marketing landing page."""
-        return FileResponse(os.path.join(LANDING_DIR, "index.html"))
+    def serve_landing() -> RedirectResponse:
+        """Redirect /landing to the mounted landing static root so relative assets resolve."""
+        return RedirectResponse(url="/landing-static/")
 
 

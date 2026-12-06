@@ -1,9 +1,11 @@
 import os
 import re
 import json
+import math
 import logging
+import threading
 from typing import Dict, Any, List, Optional, Tuple
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from backend.models import FoodItem, MealLog, ChatMessage, WorkoutLog
 from backend.nutrition_service import nutrition_service
@@ -97,8 +99,9 @@ class AIInterpreter:
         self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         self.last_meal: Optional[MealLog] = None
         self.conversation_context: Dict[str, Any] = {}
-        # Multi-user isolated pending food logs waiting for category selection
+        # Thread-safe multi-user isolated pending food logs waiting for category selection
         self.pending_food_logs: Dict[str, Dict[str, Any]] = {}
+        self._pending_lock = threading.Lock()
 
     def classify_intent(self, user_text: str, current_meals: Optional[List[MealLog]] = None) -> str:
         """
@@ -226,23 +229,27 @@ class AIInterpreter:
         text_lower = clean_text.lower()
 
         # 1. Cancel pending food log
-        if re.search(r'\b(?:cancel|never\s*mind|clear|abort|stop|don\'?t\s+log)\b', text_lower) and user_id in self.pending_food_logs:
-            self.pending_food_logs.pop(user_id, None)
-            return {
-                "intent": INTENT_NOT_FOOD_RELATED,
-                "type": "not_food_related",
-                "reply_text": "Cancelled! What else would you like to log or ask?"
-            }
+        if re.search(r'\b(?:cancel|never\s*mind|clear|abort|stop|don\'?t\s+log)\b', text_lower):
+            with self._pending_lock:
+                had_pending = self.pending_food_logs.pop(user_id, None) is not None
+            if had_pending:
+                return {
+                    "intent": INTENT_NOT_FOOD_RELATED,
+                    "type": "not_food_related",
+                    "reply_text": "Cancelled! What else would you like to log or ask?"
+                }
 
         # 2. Category selection for pending food log
         selected_type = (context or {}).get("selected_meal_type") or is_category_selection(clean_text)
-        if selected_type and user_id in self.pending_food_logs:
-            pending = self.pending_food_logs.pop(user_id)
-            items = pending["items"]
-            return self._create_meal_from_items(items, selected_type, pending.get("text", user_text), context)
+        if selected_type:
+            with self._pending_lock:
+                pending = self.pending_food_logs.pop(user_id, None)
+            if pending:
+                items = pending["items"]
+                return self._create_meal_from_items(items, selected_type, pending.get("text", user_text), context)
 
         intent = self.classify_intent(user_text, current_meals)
-        logger.info("🎯 [INTENT] Classified message as: '%s' -> %s (user: %s)", user_text, intent, user_id)
+        logger.info("🎯 [INTENT] Classified message (%d chars) -> %s (user: %s)", len(user_text), intent, user_id)
 
         if intent == INTENT_NOT_FOOD_RELATED:
             return self._handle_not_food_related(user_text, context)
@@ -572,6 +579,7 @@ class AIInterpreter:
             duration = int(mins_match.group(1))
             if "hour" in mins_match.group(0) or "hr" in mins_match.group(0):
                 duration = duration * 60
+        duration = max(1, min(duration, 1440))
 
         rate_per_min = 9.0
         activity = "Workout"
@@ -600,6 +608,7 @@ class AIInterpreter:
             burned = int(burned_match.group(1))
         else:
             burned = int(round(rate_per_min * duration))
+        burned = max(0, min(burned, 20000))
 
         logger.info("🏃 [WORKOUT: Rule-Based] Logged %s for %d mins (-%d kcal)", activity, duration, burned)
         return {
@@ -733,7 +742,7 @@ class AIInterpreter:
 
         try:
             from groq import Groq, RateLimitError, APIConnectionError, APIStatusError
-            client = Groq(api_key=api_key)
+            client = Groq(api_key=api_key, timeout=12.0, max_retries=1)
 
             system_prompt = (
                 "You are an expert nutritional food parser. "
@@ -777,46 +786,7 @@ class AIInterpreter:
             clean_json_str = re.sub(r'\s*```$', '', clean_json_str).strip()
 
             parsed_data = json.loads(clean_json_str)
-            raw_items = parsed_data.get("items", [])
-            meal_type = parsed_data.get("meal_type") or self._infer_meal_type(text)
-
-            if not raw_items:
-                logger.warning("⚠️ [PARSER: Groq LLM] Groq returned empty items list for: '%s'", text)
-                return None
-
-            food_items: List[FoodItem] = []
-            for it in raw_items:
-                raw_name = str(it.get("name", "")).strip()
-                if not raw_name:
-                    continue
-                try:
-                    qty = float(it.get("quantity") or 1.0)
-                except (ValueError, TypeError):
-                    qty = 1.0
-                unit = str(it.get("unit") or "serving").strip()
-
-                # Defensive normalization: if model returns quantity=250 and unit="ml", normalize to 1 unit of 250ml
-                if unit.lower() in ["ml", "g", "gram", "grams", "oz"] and qty > 5:
-                    unit = f"{int(qty) if qty.is_integer() else qty}{unit.lower()}"
-                    qty = 1.0
-
-                nut = nutrition_service.get_nutrition(raw_name, qty, unit)
-                food_items.append(FoodItem(
-                    name=nut.get("name", raw_name.title()),
-                    quantity=qty,
-                    unit=nut.get("unit", unit),
-                    calories=nut["calories"],
-                    protein=nut["protein"],
-                    carbs=nut["carbs"],
-                    fats=nut["fats"]
-                ))
-
-            if food_items:
-                return {
-                    "items": food_items,
-                    "meal_type": meal_type
-                }
-            return None
+            return self._validate_and_resolve_groq_payload(parsed_data, text)
 
         except RateLimitError as e:
             logger.error("❌ [PARSER: Groq LLM] Groq rate limit hit: %s", e)
@@ -827,6 +797,77 @@ class AIInterpreter:
         except Exception as e:
             logger.error("❌ [PARSER: Groq LLM] Groq API error: %s", e)
             return None
+
+    def _validate_and_resolve_groq_payload(self, parsed_data: Any, text: str) -> Optional[Dict[str, Any]]:
+        """Schema-validate and clamp Groq JSON output to safe, finite nutrition bounds."""
+        if not isinstance(parsed_data, dict):
+            return None
+
+        raw_items = parsed_data.get("items", [])
+        if not isinstance(raw_items, list) or not raw_items:
+            logger.warning("⚠️ [PARSER: Groq LLM] Groq returned empty items list for: '%s'", text)
+            return None
+
+        raw_meal_type = str(parsed_data.get("meal_type") or "").strip()
+        meal_type_lookup = {mt.lower(): mt for mt in VALID_MEAL_TYPES}
+        meal_type_lookup["snack"] = "Snacks"
+        meal_type = meal_type_lookup.get(raw_meal_type.lower()) or self._infer_meal_type(text)
+
+        food_items: List[FoodItem] = []
+        for it in raw_items[:25]:
+            if not isinstance(it, dict):
+                continue
+            raw_name = str(it.get("name", "")).strip()[:120]
+            if not raw_name:
+                continue
+
+            raw_qty = it.get("quantity")
+            try:
+                qty = float(1.0 if raw_qty is None else raw_qty)
+            except (ValueError, TypeError):
+                qty = 1.0
+            if not math.isfinite(qty) or qty <= 0.0:
+                qty = 1.0
+            qty = max(0.01, min(qty, 1000.0))
+
+            unit = str(it.get("unit") or "serving").strip()[:40] or "serving"
+
+            # Defensive normalization: if model returns quantity=250 and unit="ml", normalize to 1 unit of 250ml
+            if unit.lower() in ["ml", "g", "gram", "grams", "oz"] and qty > 5:
+                unit = f"{int(qty) if qty.is_integer() else qty}{unit.lower()}"[:40]
+                qty = 1.0
+
+            nut = nutrition_service.get_nutrition(raw_name, qty, unit)
+            safe_cal = nut.get("calories", 0)
+            if not isinstance(safe_cal, (int, float)) or not math.isfinite(float(safe_cal)):
+                safe_cal = 0
+            safe_cal = max(0, min(int(round(float(safe_cal))), 20000))
+
+            def _clamp_macro(val: Any) -> float:
+                try:
+                    num = float(val)
+                except (ValueError, TypeError):
+                    return 0.0
+                if not math.isfinite(num):
+                    return 0.0
+                return round(max(0.0, min(num, 2000.0)), 1)
+
+            food_items.append(FoodItem(
+                name=str(nut.get("name") or raw_name.title())[:120],
+                quantity=qty,
+                unit=str(nut.get("unit") or unit)[:40],
+                calories=safe_cal,
+                protein=_clamp_macro(nut.get("protein", 0.0)),
+                carbs=_clamp_macro(nut.get("carbs", 0.0)),
+                fats=_clamp_macro(nut.get("fats", 0.0)),
+            ))
+
+        if food_items:
+            return {
+                "items": food_items,
+                "meal_type": meal_type,
+            }
+        return None
 
     def _create_meal_from_items(
         self,
@@ -905,18 +946,18 @@ class AIInterpreter:
 
         if is_confident and rule_items:
             items = rule_items
-            logger.info("🔍 [PARSER: Rule-Based] Parsed '%s' -> %s", text, [f"{i.quantity}x {i.name}" for i in items])
+            logger.info("🔍 [PARSER: Rule-Based] Parsed %d items", len(items))
         else:
-            logger.info("⚠️ [PARSER: Rule-Based] Low confidence for '%s'. Calling Groq LLM fallback...", text)
+            logger.info("⚠️ [PARSER: Rule-Based] Low confidence. Calling Groq LLM fallback...")
             groq_res = self._parse_with_groq(text)
             if groq_res and groq_res.get("items"):
                 items = groq_res["items"]
-                logger.info("🤖 [PARSER: Groq LLM] Parsed '%s' -> %s", text, [f"{i.quantity}x {i.name}" for i in items])
+                logger.info("🤖 [PARSER: Groq LLM] Parsed %d items", len(items))
             elif rule_items:
                 items = rule_items
-                logger.warning("⚠️ [PARSER: Best Effort] Fallback to rule-based for '%s'", text)
+                logger.warning("⚠️ [PARSER: Best Effort] Fallback to rule-based (%d items)", len(items))
             else:
-                logger.info("ℹ️ [INTENT] No food items identified for '%s' -> not_food_related", text)
+                logger.info("ℹ️ [INTENT] No food items identified -> not_food_related")
                 return self._handle_not_food_related(text, context)
 
         if not items:
@@ -928,11 +969,20 @@ class AIInterpreter:
             return self._create_meal_from_items(items, explicit_cat, text, context)
 
         # 3. Ask user which meal to log in for (Breakfast, Lunch, Snacks, Cheat Meal, Dinner)
-        self.pending_food_logs[user_id] = {
-            "items": items,
-            "text": text,
-            "timestamp": datetime.now()
-        }
+        now_dt = datetime.now()
+        with self._pending_lock:
+            stale_cutoff = now_dt - timedelta(hours=1)
+            stale_users = [uid for uid, entry in self.pending_food_logs.items() if entry.get("timestamp", now_dt) < stale_cutoff]
+            for uid in stale_users:
+                self.pending_food_logs.pop(uid, None)
+            if len(self.pending_food_logs) >= 1000 and user_id not in self.pending_food_logs:
+                oldest_uid = next(iter(self.pending_food_logs))
+                self.pending_food_logs.pop(oldest_uid, None)
+            self.pending_food_logs[user_id] = {
+                "items": items,
+                "text": text,
+                "timestamp": now_dt
+            }
 
         food_summary = ", ".join(f"{int(i.quantity) if i.quantity.is_integer() else i.quantity}x {i.name}" for i in items)
         return {
@@ -1024,7 +1074,8 @@ class AIInterpreter:
                     if not food_name:
                         food_name = seg
 
-        food_name_clean = food_name.strip()
+        food_name_clean = food_name.strip()[:120]
+        qty = max(0.01, min(float(qty), 1000.0))
         nut = nutrition_service.get_nutrition(food_name_clean, qty, unit)
 
         resolved_unit = unit if unit not in ["serving", "item"] else nut.get("unit", unit)
